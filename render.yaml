@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: apex-monkey-rooms
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python render_room.py
+    healthCheckPath: /

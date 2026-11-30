@@ -1,0 +1,47 @@
+import sqlite3
+from modes import FREE, PAID
+
+STARTER_ITEMS = ("tide", "ember")
+
+class Locker:
+    def __init__(self, path):
+        self.path = path
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS wallets(player TEXT PRIMARY KEY, coins INTEGER NOT NULL DEFAULT 500);
+                CREATE TABLE IF NOT EXISTS locker_items (
+                    player TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY(player,item));
+                CREATE TABLE IF NOT EXISTS locker_outfits (
+                    player TEXT PRIMARY KEY, equipped TEXT NOT NULL DEFAULT '');
+            """)
+
+    def load(self, player):
+        with sqlite3.connect(self.path) as db:
+            db.execute("INSERT OR IGNORE INTO locker_outfits(player) VALUES (?)", (player,))
+            db.executemany("INSERT OR IGNORE INTO locker_items VALUES (?,?)",
+                           [(player, item) for item in (*STARTER_ITEMS,"starter_monster")])
+            equipped = db.execute("SELECT equipped FROM locker_outfits WHERE player=?", (player,)).fetchone()[0]
+            owned = [row[0] for row in db.execute("SELECT item FROM locker_items WHERE player=? ORDER BY item", (player,))]
+            db.execute("INSERT OR IGNORE INTO wallets(player) VALUES (?)",(player,))
+            coins=db.execute("SELECT coins FROM wallets WHERE player=?",(player,)).fetchone()[0]
+            return {"owned": owned, "equipped": equipped, "coins":coins}
+
+    def equip(self, player, item):
+        if not isinstance(item, str) or len(item)>40:
+            return False
+        with sqlite3.connect(self.path) as db:
+            return db.execute("""UPDATE locker_outfits SET equipped=? WHERE player=?
+                AND (?='' OR EXISTS(SELECT 1 FROM locker_items WHERE player=? AND item=?))""",
+                (item, player, item, player, item)).rowcount == 1
+
+    def buy(self, player, item, unlimited=False):
+        if item not in PAID:
+            return "Item unavailable"
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM locker_items WHERE player=? AND item=?",(player,item)).fetchone():
+                return "Already owned"
+            if not unlimited and not db.execute("UPDATE wallets SET coins=coins-500 WHERE player=? AND coins>=500",(player,)).rowcount:
+                return "Need 500 Apex Coins"
+            db.execute("INSERT INTO locker_items VALUES (?,?)",(player,item))
+            return "Purchased"
