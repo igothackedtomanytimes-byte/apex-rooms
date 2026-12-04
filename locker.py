@@ -1,5 +1,5 @@
 import sqlite3
-from modes import FREE, PAID
+from modes import FORMS, PAID
 
 STARTER_ITEMS = ("tide", "ember")
 
@@ -19,7 +19,7 @@ class Locker:
         with sqlite3.connect(self.path) as db:
             db.execute("INSERT OR IGNORE INTO locker_outfits(player) VALUES (?)", (player,))
             db.executemany("INSERT OR IGNORE INTO locker_items VALUES (?,?)",
-                           [(player, item) for item in (*STARTER_ITEMS,"starter_monster")])
+                           [(player, item) for item in STARTER_ITEMS])
             equipped = db.execute("SELECT equipped FROM locker_outfits WHERE player=?", (player,)).fetchone()[0]
             owned = [row[0] for row in db.execute("SELECT item FROM locker_items WHERE player=? ORDER BY item", (player,))]
             db.execute("INSERT OR IGNORE INTO wallets(player) VALUES (?)",(player,))
@@ -34,14 +34,15 @@ class Locker:
                 AND (?='' OR EXISTS(SELECT 1 FROM locker_items WHERE player=? AND item=?))""",
                 (item, player, item, player, item)).rowcount == 1
 
-    def buy(self, player, item, unlimited=False):
-        if item not in PAID:
+    def buy(self, player, item, unlimited=False, price=500):
+        price = FORMS.get(item, price)
+        if item not in PAID or type(price) is not int or not 0<=price<=2147483647:
             return "Item unavailable"
         with sqlite3.connect(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM locker_items WHERE player=? AND item=?",(player,item)).fetchone():
                 return "Already owned"
-            if not unlimited and not db.execute("UPDATE wallets SET coins=coins-500 WHERE player=? AND coins>=500",(player,)).rowcount:
-                return "Need 500 Apex Coins"
+            if not unlimited and not db.execute("UPDATE wallets SET coins=coins-? WHERE player=? AND coins>=?",(price,player,price)).rowcount:
+                return f"Need {price} Apex Coins"
             db.execute("INSERT INTO locker_items VALUES (?,?)",(player,item))
             return "Purchased"

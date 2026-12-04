@@ -1,0 +1,36 @@
+{
+  "offers": [
+    {
+      "reward": "trail_cap",
+      "price": 500
+    },
+    {
+      "reward": "trail_jersey",
+      "price": 500
+    },
+    {
+      "reward": "bow_tie",
+      "price": 500
+    },
+    {
+      "reward": "sprout_pin",
+      "price": 500
+    },
+    {
+      "reward": "aurora_glasses",
+      "price": 500
+    },
+    {
+      "reward": "firefly_lantern",
+      "price": 500
+    },
+    {
+      "reward": "ember_glasses",
+      "price": 500
+    },
+    {
+      "reward": "pocket_compass",
+      "price": 500
+    }
+  ]
+}

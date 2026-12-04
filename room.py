@@ -14,12 +14,16 @@ import time
 from pathlib import Path
 from coin_store import CoinStore
 from playtest import Playtest, clean, specimen, CATALOGUE, REVIEWED_AWARDS
-from modes import Hunt, BITS, CARRY, PAID
+from modes import Hunt, BITS, CARRY, PAID, FORMS, WIN_REWARD, SHAPESHIFTER, INFECTION
 from monster import MonsterRoom
 from badges import Badges, CATALOG
 from locker import Locker
 from pose_guard import PoseGuard
 from fern_owner import OwnerModeration
+from owner_console import Console
+
+OWNER_ID = "5275194315"
+
 
 class Room:
     def __init__(self, accounts, database, public=False):
@@ -28,16 +32,18 @@ class Room:
         with sqlite3.connect(database) as db:
             db.execute("CREATE TABLE IF NOT EXISTS player_ids (account TEXT PRIMARY KEY, public_id TEXT UNIQUE NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS apex_owner_target(slot INTEGER PRIMARY KEY CHECK(slot=1), public_id TEXT NOT NULL)")
-            db.execute("INSERT OR IGNORE INTO apex_owner_target VALUES(1,?)", ("4727162006",))
-            self.owner_number=db.execute("SELECT public_id FROM apex_owner_target WHERE slot=1").fetchone()[0]
+            # A saved override from an older build cannot transfer this role.
+            self.owner_number=OWNER_ID
+            db.execute("INSERT OR REPLACE INTO apex_owner_target VALUES(1,?)", (OWNER_ID,))
             registered=db.execute("SELECT account FROM player_ids WHERE public_id=?", (self.owner_number,)).fetchone()
         self.policy = OwnerModeration(database, registered[0] if registered else "<unassigned>")
         self.id_cache={}
         self.peers = {}
         self.poses = {}
-        self.monsters=MonsterRoom()
+        self.monsters=MonsterRoom(self.public_id)
         self.hunts={}
         self.specimens={}
+        self.machine_times={}
         self.gifts_everyone=False
         self.playtest=Playtest(database)
         self.wardrobes={}
@@ -68,6 +74,7 @@ class Room:
         self.carry={}
         self.gear={}
         self.database = database
+        self.console = Console(self)
         with sqlite3.connect(database) as db:
             db.execute("CREATE TABLE IF NOT EXISTS display_names(account TEXT PRIMARY KEY,nick TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS title_slots(account TEXT PRIMARY KEY,title TEXT NOT NULL)")
@@ -80,18 +87,32 @@ class Room:
         if not members:
             self.hunts.pop(room,None)
             self.doors.pop(room,None)
+            self.machine_times.pop(room,None)
+            self.console.rooms.pop(room,None)
         if members and room.startswith("hunt/") and room not in self.hunts:self.hunts[room]=Hunt()
         hunt=self.hunts.get(room)
         if hunt:
-            previous=hunt.hunter
-            participants=set(getattr(hunt,"participants",()))
-            hunt.tick(members,self.monsters,time.monotonic(),self.preferred)
-            if previous and hunt.hunter is None:
-                winners=({previous} if hunt.result=="Monster wins" else hunt.survivors) & set(members) & participants
+            before = {p: hunt.phase(p) for p in members}
+            volunteers = {}
+            if not hunt.mode or hunt.mode == INFECTION:
+                for p in members:
+                    selected = self.preferred.get(p, 0)
+                    item = "starter_monster" if selected == 1 else "og_monster"
+                    if selected and item in self.wardrobes.get(p, {}).get("owned", ()):
+                        volunteers[p] = selected
+            winners = hunt.tick(members, self.monsters, time.monotonic(), volunteers)
+            moved = [p for p in members if before[p] != hunt.phase(p)]
+            for p in moved:
+                self.monsters.forget(p)
+                self.wing.pop(p, None)
+                self.poses.pop(p, None)
+            if winners:
                 with sqlite3.connect(self.database) as db:
-                    db.executemany("UPDATE wallets SET coins=coins+500 WHERE player=?",[(p,) for p in winners])
-                for p in winners:self.balances[p]=self.balances.get(p,0)+500
-            if hunt.hunter and not previous:hunt.participants=set(members)
+                    for p in winners:
+                        db.execute("UPDATE wallets SET coins=min(coins+?,2147483646) WHERE player=?",
+                                   (WIN_REWARD, p))
+                        self.balances[p] = db.execute(
+                            "SELECT coins FROM wallets WHERE player=?", (p,)).fetchone()[0]
         return hunt
 
     def public_id(self, account):
@@ -101,10 +122,17 @@ class Room:
             row=db.execute("SELECT public_id FROM player_ids WHERE account=?",(account,)).fetchone()
             if row:
                 self.id_cache[account]=row[0];return row[0]
-            candidate=str(1000000000+int(account[6:14],16)) if re.fullmatch(r"Guest-[0-9a-f]{20}",account) else None
+            # Only operator binding may allocate the reserved number on an empty host.
+            # An existing profile keeps its number even if environment settings change.
+            candidate = None
+            if account == os.environ.get("APEX_OWNER_PROFILE"):
+                candidate = self.owner_number
+            elif re.fullmatch(r"Guest-[0-9a-f]{20}", account):
+                candidate = str(1000000000 + int(account[6:14], 16))
             while True:
                 ident=candidate or str(10000000+secrets.randbelow(90000000))
                 candidate=None
+                if ident==self.owner_number and account!=os.environ.get("APEX_OWNER_PROFILE",""):continue
                 if db.execute("INSERT OR IGNORE INTO player_ids VALUES (?,?)",(account,ident)).rowcount:
                     self.id_cache[account]=ident;return ident
 
@@ -113,10 +141,10 @@ class Room:
         counts={}
         for account,room in self.lobbies.items():
             if account!=exclude and room.startswith(prefix):counts[room]=counts.get(room,0)+1
-        available=[r for r in counts if counts[r]<16 and r!=avoid]
+        available=[r for r in counts if counts[r]<16 and r!=avoid and not self.console.state(r)["locked"]]
         if available:return min(available,key=lambda r:(-counts[r],r))
         number=1
-        while prefix+"%03d"%number in counts or prefix+"%03d"%number==avoid:number+=1
+        while prefix+"%03d"%number in counts or prefix+"%03d"%number in self.lobbies.values() and self.console.state(prefix+"%03d"%number)["locked"] or prefix+"%03d"%number==avoid:number+=1
         return prefix+"%03d"%number
 
     async def serve(self, reader, writer):
@@ -154,7 +182,7 @@ class Room:
                 self.names[name]=self.playtest.nick(name) or self.names[name]
             self.slots[name]=next(i for i in range(16) if all(self.lobbies[k]!=initial or v!=i for k,v in self.slots.items()))
             last_keeper_jump=0
-            guard=PoseGuard();arrival=None;seen_spec={}
+            guard=PoseGuard();arrival=None;seen_spec={};phase=None
             last_report=0
             tokens=8.
             last_command=time.monotonic()
@@ -163,7 +191,9 @@ class Room:
             self.balances[name]=inventory["coins"]
             inventory["owned"]=self.lockers.load(name)["owned"]
             player_number=self.public_id(name)
-            game_owner=player_number==self.owner_number
+            bound_account=os.environ.get("APEX_OWNER_PROFILE")
+            game_owner=(player_number==self.owner_number and
+                        (not bound_account or name==bound_account))
             if game_owner:self.policy.owner=name
             badge_state=self.badge_store.state(name,owner=game_owner)
             allowed_titles=["content_creator","beta_tester","moderator","owner"]
@@ -178,8 +208,10 @@ class Room:
                 slot=db.execute("SELECT badge FROM badge_slots WHERE player=?",(name,)).fetchone()
             badge_state["badge"]=slot[0] if slot and slot[0] in ward["badges"] else ""
             self.badge_slots[name]=badge_state["badge"]
+            if inventory["equipped"] not in ward["owned"]:
+                inventory["equipped"]=""
             self.outfits[name]=inventory["equipped"]
-            await reply(paidStore=self.store.enabled,giftTools=self.gifts_everyone or game_owner,titles=allowed_titles,title=self.titles[name],monsterVersion=5,slot=self.slots[name],room=initial,id=player_number,owner=game_owner,nick=self.names[name],**inventory,**badge_state)
+            await reply(paidStore=self.store.enabled,giftTools=False,**self.console.permissions(name),titles=allowed_titles,title=self.titles[name],monsterVersion=8,slot=self.slots[name],room=initial,id=player_number,owner=game_owner,nick=self.names[name],**inventory,**badge_state)
             while True:
                 req=await receive()
                 action=req.get("type")
@@ -204,11 +236,10 @@ class Room:
                     await reply(message="Friends updated");continue
                 if action in ("join","public","mode","follow","code","create"):
                     selected=req.get("mode") or "hub"
-                    if selected not in ("hub","sandbox"):
+                    if selected not in ("hub","sandbox","hunt"):
                         await reply(error="Unknown mode");continue
                     code=req.get("text","")
                     current=self.lobbies[name].split("/",1)[1]
-                    same_mode=selected==self.lobbies[name].split("/",1)[0]
                     if action=="follow":
                         target=next((k for k in self.peers if self.public_id(k)==code),None)
                         if target is None:
@@ -222,7 +253,7 @@ class Room:
                             pin=str(10000000+secrets.randbelow(90000000))
                             code=selected+"/ROOM-"+pin
                             if clean(pin,True) and code not in self.lobbies.values():break
-                    elif action=="public" or (action=="mode" and (current.startswith("PUB-") or same_mode)):
+                    elif action=="public" or (action=="mode" and current.startswith("PUB-")):
                         code=self.match(name,selected,self.lobbies[name] if action=="mode" else None)
                     else:
                         if action=="mode":code=current.removeprefix("ROOM-")
@@ -231,17 +262,53 @@ class Room:
 
                         code=selected+"/ROOM-"+code
                     taken={self.slots[k] for k in self.peers if k!=name and self.lobbies[k]==code}
+                    if code!=self.lobbies[name] and self.console.state(code)["locked"] and not game_owner:
+                        await reply(error="Lobby locked");continue
                     if len(taken)>=16:
                         await reply(error="Lobby full");continue
                     if code==self.lobbies[name]:
-                        await reply(slot=self.slots[name],room=code);continue
-                    guard=PoseGuard();arrival=None;seen_spec={}
-                    previous=self.lobbies[name];self.lobbies[name]=code;self.tick_room(previous);self.specimens.pop(previous,None) if previous not in self.lobbies.values() else None;self.slots[name]=next(i for i in range(16) if i not in taken)
+                        await reply(slot=self.slots[name],room=code,**self.console.permissions(name));continue
+                    guard=PoseGuard();arrival=None;seen_spec={};phase=None
+                    self.preferred.pop(name,None)
+                    self.console.leave(name);previous=self.lobbies[name];self.lobbies[name]=code;self.tick_room(previous);self.specimens.pop(previous,None) if previous not in self.lobbies.values() else None;self.slots[name]=next(i for i in range(16) if i not in taken)
                     self.wing.pop(name,None);self.poses.pop(name,None);self.monsters.forget(name);self.audio[name].clear()
                     for q in self.audio.values():q[:]=[clip for clip in q if clip["id"]!=self.public_id(name)]
-                    await reply(slot=self.slots[name],room=code);continue
+                    await reply(slot=self.slots[name],room=code,**self.console.permissions(name));continue
                 room=self.lobbies[name]
                 hunt=self.tick_room(room)
+                if action == "vote":
+                    if not hunt or req.get("mode") != room or req.get("roundNumber") != hunt.number:
+                        await reply(error="Vote in the monster lobby")
+                        continue
+                    try:
+                        hunt.vote(name, req.get("selected"), req.get("seconds"), req.get("text"))
+                        self.tick_room(room)
+                        await reply(message="Vote saved")
+                    except ValueError as error:
+                        await reply(error=str(error))
+                    continue
+                if action == "machine":
+                    machine = req.get("text")
+                    if not room.startswith("sandbox/") or req.get("mode") != room or machine not in ("1", "2"):
+                        await reply(error="Choose a machine in Sandbox")
+                        continue
+                    ready = self.machine_times.setdefault(room, {})
+                    if now < ready.get(machine, 0):
+                        await reply(error="Machine busy")
+                        continue
+                    ready[machine] = now + 3
+                    for peer, place in self.lobbies.items():
+                        if peer != name and place == room:
+                            self.console.signal(peer, "machine", machine)
+                    await reply(message="Machine running")
+                    continue
+                if action=="owner":
+                    if hunt and req.get("op") in ("form", "event", "damage"):
+                        await reply(error="The round controls forms and damage")
+                        continue
+                    try:result=self.console.run(name,room,req)
+                    except ValueError as error:result=dict(error=str(error))
+                    await reply(**result);continue
                 if action=="shutter" and room.startswith("hub/"):
                     self.doors[room]=not self.doors.get(room,False)
                     await reply(door=self.doors[room]);continue
@@ -270,15 +337,32 @@ class Room:
                     await reply(message="OG set claimed",**ward);continue
                 if action in ("buy","buttonbuy"):
                     item=req.get("text")
-                    price=req.get("seconds") if action=="buttonbuy" else 500
+                    price=req.get("seconds") if action=="buttonbuy" else min((cost for reward,cost in self.button_offers if reward==item),default=500)
                     if action=="buttonbuy" and (not isinstance(item,str) or type(price) is not int or (item,price) not in self.button_offers):
                         await reply(error="This offer has not been published on the host");continue
-                    msg=self.lockers.buy(name,item,unlimited=(action=="buy" and not self.store.enabled),price=price) if isinstance(item,str) else "Item unavailable"
+                    if isinstance(item, str) and item in FORMS:
+                        if action != "buy" or not hunt or hunt.playing(name):
+                            await reply(error="Buy forms in the Be the Monster lobby")
+                            continue
+                        ward = self.playtest.wardrobe(name,self.lockers,self.badge_store,game_owner)
+                        if item in ward["owned"]:
+                            await reply(message="Already owned", coins=self.balances[name], **ward)
+                            continue
+                        with sqlite3.connect(self.database) as db:
+                            restriction = db.execute(
+                                "SELECT 1 FROM test_access WHERE account=? AND item=? AND enabled=0 "
+                                "AND (expires=0 OR expires>?)", (name, item, time.time())
+                            ).fetchone()
+                        if restriction:
+                            await reply(error="This form has been disabled")
+                            continue
+                    msg=self.lockers.buy(name,item,unlimited=False,price=price) if isinstance(item,str) else "Item unavailable"
                     inventory=self.lockers.load(name)
                     self.wardrobes[name]=self.playtest.wardrobe(name,self.lockers,self.badge_store,game_owner)
                     inventory["owned"]=self.wardrobes[name]["owned"]
                     self.balances[name]=inventory["coins"]
-                    await reply(message=msg,**inventory,badges=self.wardrobes[name]["badges"],badge=self.badge_slots[name]);continue
+                    await reply(message=msg,**inventory,badges=self.wardrobes[name]["badges"],
+                                titles=self.wardrobes[name]["titles"],badge=self.badge_slots[name]);continue
                 if action in ("badge","equip","moderate") and self.monsters.forms.get(name):
                     await reply(error="Return to normal form first");continue
                 if action=="badge":
@@ -309,59 +393,66 @@ class Room:
                         db.execute("INSERT INTO reports VALUES (?,?,?,?)",(int(time.time()),self.lobbies[name],name,target))
                     last_report=time.monotonic();await reply(message="Report recorded");continue
                 if action=="gift":
-                    target=next((k for k in self.peers if self.lobbies[k]==room and self.public_id(k)==req.get("text")),None)
-                    op=req.get("op");item=req.get("item");seconds=req.get("seconds",0)
-                    if not (game_owner or self.gifts_everyone) or target is None:
-                        await reply(error="Gift tools unavailable");continue
-                    if type(seconds)!=int or not 0<=seconds<=31536000:
-                        await reply(error="Invalid duration");continue
-                    if op in ("grant","remove") and isinstance(item,str) and item in CATALOGUE:
-                        if item in {"owner","owner_badge","kick_hammer","ban_hammer"}:
-                            await reply(error="Bound to owner ID");continue
-                        if item in REVIEWED_AWARDS and not game_owner:
-                            await reply(error="Owner award required");continue
-                        self.playtest.override(target,item,op=="grant",seconds);self.refresh.add(target)
-                    elif op=="coins":
-                        with sqlite3.connect(self.database) as db:db.execute("UPDATE wallets SET coins=MIN(2147483600,coins+500) WHERE player=?",(target,))
-                        self.balances[target]=self.lockers.load(target)["coins"]
-                    elif op=="rename" and clean(item):
-                        with sqlite3.connect(self.database) as db:db.execute("INSERT OR REPLACE INTO test_names VALUES (?,?,?)",(target,item.strip(),time.time()+seconds if seconds else 0))
-                        self.names[target]=item.strip()
-                    elif op=="defeat":self.monsters.wounds[target]=(15,time.monotonic()+(seconds or 8))
-                    elif op in ("kick","ban"):
-                        if op=="ban":
-                            with sqlite3.connect(self.database) as db:db.execute("INSERT OR REPLACE INTO fern_bans VALUES (?,?)",(target,int(time.time())+seconds if seconds else -1))
-                        await reply(message="Player "+("kicked" if op=="kick" else "banned"));self.peers[target].close();continue
-                    else:
-                        await reply(error="Choose a valid action, item or name");continue
-                    await reply(message="Applied "+op);continue
+                    await reply(error="Use the owner menu");continue
                 if action=="moderate":
-                    if not game_owner:
-                        await reply(error="Game owner required");continue
-                    target=next((k for k in self.peers if self.public_id(k)==req.get("text")),None)
-                    if not target or self.lobbies.get(target)!=self.lobbies[name]:
-                        await reply(error="Target unavailable");continue
-                    try:self.policy.moderate(name,target,req.get("seconds"),lambda k:self.peers[k].close())
-                    except (PermissionError,ValueError):await reply(error="Owner or valid duration required");continue
-                    await reply(message="Moderation applied");continue
+                    seconds=req.get("seconds")
+                    try:
+                        result=self.console.run(name,room,dict(op="kick" if seconds==0 else "ban",text=req.get("text"),seconds=seconds,nonce=secrets.token_hex(16)))
+                    except ValueError as error:result=dict(error=str(error))
+                    await reply(**result);continue
                 if action!="pose":break
                 p=req.get("p")
                 if not isinstance(p,list) or len(p)!=33 or any(type(v) not in (int,float) or abs(v)>10000 or not math.isfinite(v) for v in p):break
+                if hunt:
+                    requested = req.get("selected")
+                    self.preferred[name] = requested if type(requested) is int and requested in (1, 2) else 0
+                    current = hunt.phase(name)
+                    if current != phase:
+                        guard = PoseGuard()
+                        arrival = None
+                        phase = current
+                    # Wait for acknowledgment of the new spawn. Never sweep a hand
+                    # between distant lobbies, even if an old pose crosses the deadline.
+                    if current != (req.get("roundNumber"), req.get("playing"), req.get("assigned", 0)):
+                        req["ready"] = False
                 if req.get("ready") is True:
                     form=req.get("form",0)
                     form=form if type(form) is int and form in (1,2) else 0
-                    pref=req.get("selected",1);self.preferred[name]=pref if pref in (1,2) else 1
-                    if not room.startswith("sandbox/"):form=0
+                    control=self.console.state(room)
+                    owned = self.wardrobes[name]["owned"]
+                    if not room.startswith("sandbox/") or (form == 2 and "og_monster" not in owned and "og_top_hat" not in owned):
+                        form = 0
+                    if self.console.allowed(name) and self.console.flag(name,"form"):form=self.console.flag(name,"form")
+                    if hunt:
+                        form = hunt.hunters.get(name, 0)
+                        disguised = form and hunt.mode == SHAPESHIFTER and req.get("disguised") is True
+                        if disguised:
+                            form = 0
+                    landing=self.console.landings.get(name)
+                    if landing and time.monotonic()>landing[1]:self.console.landings.pop(name,None)
+                    elif landing and math.dist(p[:3],landing[0])<3.5:guard=PoseGuard();self.console.landings.pop(name,None)
+                    frozen=self.console.flag(name,"freeze")
+                    if frozen and name in self.poses:p=self.poses[name]
 
                     if req.get("returning") is True and arrival and guard.position and math.dist(p[:3],arrival)<2 and math.dist(p[:3],guard.position)>2.5:guard=PoseGuard()
                     jump=req.get("keeperJump",0)
-                    keeper_move=game_owner and type(jump) is int and jump>last_keeper_jump
+                    keeper_move=self.console.allowed(name) and type(jump) is int and jump>last_keeper_jump
                     pose_guard=PoseGuard() if keeper_move else guard
-                    if pose_guard.accepts(p,time.monotonic(),1.85 if form else 1.05):
+                    speed=max(self.console.flag(name,"speed"),self.console.flag(name,"jump"))
+                    if pose_guard.accepts(p,time.monotonic(),1.85 if form else 1.05,speed):
                         guard=pose_guard
                         if keeper_move:last_keeper_jump=jump
-                        if hunt and hunt.hunter!=name and name not in hunt.survivors:self.monsters.pause(name);self.monsters.forms[name]=0
-                        else:self.monsters.observe(name,self.lobbies[name],p,form,time.monotonic())
+                        if hunt and not hunt.playing(name):self.monsters.pause(name);self.monsters.forms[name]=0
+                        else:
+                            immune={k for k in self.peers if self.console.flag(k,"god")}
+                            swings=None if frozen or keeper_move else req.get("swings")
+                            enabled = bool(hunt.mode) if hunt else bool(control["damage"])
+                            if hunt:
+                                allies = hunt.hunters.keys() if name in hunt.hunters else hunt.survivors
+                                immune.update(allies - {name})
+                                if disguised:
+                                    immune.update(hunt.survivors)
+                            self.monsters.observe(name,room,p,form,time.monotonic(),enabled,immune,swings)
                         carry=req.get("carry",0)
                         self.carry[name]=carry if not form and type(carry) is int and 0<=carry<=54 and (carry&7)<=6 and ((carry>>3)&7)<=6 and ((carry&7)==0 or (carry&7)!=(carry>>3)) else 0
                         outfit=req.get("originals",0)
@@ -371,14 +462,15 @@ class Room:
                         for shift in (0,3):
                             if CARRY[(self.carry[name]>>shift)&7] not in valid:self.carry[name]&=~(7<<shift)
                         state=req.get("gear",0)
-                        state=state if type(state) is int and 0<=state<=31 and not form else 0
+                        state=state if type(state) is int and 0<=state<=127 and not form else 0
                         slots=self.carry[name];left=state&3 if (slots&7) else 0;right=(state>>2)&3 if slots>>3 else 0
                         left=left if left in (1,2) else 0;right=right if right in (1,2) and right!=left else 0
                         glow=(state&16) if (slots&7)==5 or slots>>3==5 else 0
-                        self.gear[name]=left|(right<<2)|glow
+                        brace=(state&32) if left and not right else (state&64) if right and not left else 0
+                        self.gear[name]=left|(right<<2)|glow|brace
                         if arrival is None:arrival=p[:3]
                         self.poses[name]=p
-                        wire=req.get("wing");self.wing[name]=wire if isinstance(wire,str) and len(wire)<1800 else ""
+                        wire=req.get("wing");self.wing[name]=wire if isinstance(wire,str) and len(wire)<4800 else ""
                         violations=max(0,violations-1)
                     else:
                         violations+=1
@@ -389,7 +481,7 @@ class Room:
                     self.poses.pop(name,None);self.monsters.pause(name)
                 room=self.lobbies[name]
                 clip=req.get("voice")
-                if clip and isinstance(clip,str) and len(clip)<=4280 and req.get("ready") is True:
+                if not self.console.flag(name,"mute") and clip and isinstance(clip,str) and len(clip)<=4280 and req.get("ready") is True:
                     block=base64.b64decode(clip,validate=True)
                     if len(block)<=3200 and len(block)%2==0:
                         for k,q in self.audio.items():
@@ -402,7 +494,7 @@ class Room:
                 if room.startswith("sandbox/"):
                     records=self.specimens.setdefault(room,{})
                     incoming=req.get("spec");rejected=[]
-                    if isinstance(incoming,list):
+                    if isinstance(incoming,list) and not self.console.state(room)["dummyfreeze"]:
                         for update in sorted((d for d in incoming[:16] if isinstance(d,dict)),key=lambda d:not d.get("gone")):
                             if update.get("writer")!=player_number:continue
                             if not specimen(records,update) and isinstance(update.get("id"),str) and update["id"] not in records:rejected.append(update["id"])
@@ -425,14 +517,14 @@ class Room:
                     if self.badge_slots.get(name) not in ward["badges"]:self.badge_slots[name]=""
                     self.names[name]=self.playtest.nick(name) or ("Fern"+key[:4] if guest else name)
                     state.update(nick=self.names[name],title=self.titles[name],badge=self.badge_slots[name])
-                state["wallet"]=self.balances[name]+1
-                await reply(**state,door=self.doors.get(room,False),damage=15 if state.get("spectator") else self.monsters.damage(name,time.monotonic()),peers=[dict(keeperOwner=k==self.policy.owner,wing=self.wing.get(k,""),title=self.titles.get(k,""),form=self.monsters.forms.get(k,0),damage=15 if hunt and hunt.state(k,time.monotonic())["spectator"] else self.monsters.damage(k,time.monotonic()),id=self.public_id(k),nick=self.names[k],p=self.poses.get(k),originals=self.originals.get(k,0),carry=self.carry.get(k,0),gear=self.gear.get(k,0),equipped="" if self.monsters.forms.get(k) else self.outfits.get(k,""),badge="" if self.monsters.forms.get(k) else self.badge_slots.get(k,"")) for k in self.peers if k!=name and self.lobbies[k]==room],audio=outgoing)
+                state.update(self.console.take(name,room));state["vital"]=self.monsters.snapshot(name,time.monotonic());state["wallet"]=self.balances[name]+1
+                await reply(**state,door=self.doors.get(room,False),damage=self.monsters.damage(name,time.monotonic()),peers=[dict(vital=self.monsters.snapshot(k,time.monotonic()),hidden=bool(self.console.flag(k,"hidden")),god=bool(self.console.flag(k,"god")),keeperOwner=self.console.owner(k),consoleAccess=self.console.allowed(k),wing=self.wing.get(k,""),title=self.titles.get(k,""),form=self.monsters.forms.get(k,0),spectator=bool(hunt and hunt.mode and not hunt.playing(k)),damage=self.monsters.damage(k,time.monotonic()),id=self.public_id(k),nick=self.names[k],p=self.poses.get(k),originals=self.originals.get(k,0),carry=self.carry.get(k,0),gear=self.gear.get(k,0),equipped="" if self.monsters.forms.get(k) else self.outfits.get(k,""),badge="" if self.monsters.forms.get(k) else self.badge_slots.get(k,"")) for k in self.peers if k!=name and self.lobbies[k]==room],audio=outgoing)
                 await asyncio.sleep(.025)
         except (TimeoutError,OSError,ValueError,TypeError,KeyError,AttributeError,asyncio.IncompleteReadError):
             pass
         finally:
             if name is not None:
-                self.monsters.forget(name);self.carry.pop(name,None);self.gear.pop(name,None);self.originals.pop(name,None);self.badge_slots.pop(name,None)
+                self.console.leave(name);self.monsters.forget(name);self.carry.pop(name,None);self.gear.pop(name,None);self.originals.pop(name,None);self.badge_slots.pop(name,None)
                 self.outfits.pop(name,None);self.wing.pop(name,None)
                 previous=self.lobbies.get(name);self.titles.pop(name,None);self.balances.pop(name,None);self.preferred.pop(name,None);self.peers.pop(name,None); self.poses.pop(name,None); self.slots.pop(name,None);self.lobbies.pop(name,None);self.names.pop(name,None);self.audio.pop(name,None);self.tick_room(previous);self.wardrobes.pop(name,None);self.refresh.discard(name)
                 if previous not in self.lobbies.values():self.specimens.pop(previous,None)
@@ -442,7 +534,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--add",metavar="ACCOUNT")
     parser.add_argument("--address",help="Server address reachable from the player device")
-    parser.add_argument("--owner-id",help="Bind the sole owner to an existing permanent player number")
+    parser.add_argument("--owner-id",help="Verify the registered owner ID")
     parser.add_argument("--owner",action="store_true")
     parser.add_argument("--set-owner",metavar="EXISTING_ACCOUNT",help="Designate an existing private account when no owner is configured")
     parser.add_argument("--port",type=int,default=7788)
@@ -452,13 +544,16 @@ def main():
     path=Path("accounts.json")
     accounts=json.loads(path.read_text()) if path.exists() else {}
     if args.owner_id:
-        if not re.fullmatch(r"[0-9]{6,10}",args.owner_id):parser.error("Enter the permanent numeric player ID")
-        Room(accounts,"fern.sqlite3")
-        with sqlite3.connect("fern.sqlite3") as db:
+        if args.owner_id != OWNER_ID:parser.error("This build reserves the owner role for "+OWNER_ID)
+        database=Path(os.environ.get("FERN_STATE_DIR", ".")) / "fern.sqlite3"
+        if not database.is_file():
+            parser.error("Set FERN_STATE_DIR to the folder containing this host's fern.sqlite3")
+        with sqlite3.connect(database) as db:
             row=db.execute("SELECT account FROM player_ids WHERE public_id=?",(args.owner_id,)).fetchone()
             if not row:parser.error("That ID has not joined this host")
-            db.execute("UPDATE apex_owner_target SET public_id=? WHERE slot=1",(args.owner_id,))
-        print("Owner ID saved. Restart the room server.")
+            if os.environ.get("APEX_OWNER_PROFILE") and row[0]!=os.environ["APEX_OWNER_PROFILE"]:
+                parser.error("That ID belongs to a different account than APEX_OWNER_PROFILE")
+        print("Registered owner ID verified.")
         return
     if args.set_owner:
         if args.set_owner not in accounts:parser.error("Choose an existing private account")

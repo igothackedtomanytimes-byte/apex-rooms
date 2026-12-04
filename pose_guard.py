@@ -7,7 +7,7 @@ class PoseGuard:
         self.updated = 0.
         self.credit = 1.25
 
-    def accepts(self, p, now, reach=1.05):
+    def accepts(self, p, now, reach=1.05, speed=1):
         if not isinstance(p, list) or len(p) != 33:
             return False
         if any(type(x) not in (float, int) or abs(x) > 10000 or not math.isfinite(x) for x in p):
@@ -20,7 +20,7 @@ class PoseGuard:
         if any(math.dist(p[:3], p[i:i+3]) > reach for i in (7,14)):
             return False
         if self.position is not None:
-            budget = min(2.5, self.credit + max(0, now-self.updated)*10.)
+            budget = min(2.5*speed, self.credit + max(0, now-self.updated)*10.*speed)
             travel = math.dist(self.position, p[:3])
             if travel > budget:
                 return False

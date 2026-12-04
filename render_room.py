@@ -50,7 +50,10 @@ def application(directory, hostname):
                                  headers={"Content-Disposition": 'attachment; filename="PublicServer.json"'})
 
     async def home(request):
-        return web.Response(content_type="text/html", text='<h1>Apex room server is online</h1><a href="/PublicServer.json">Download PublicServer.json for Unity</a>')
+        return web.Response(content_type="text/html", text=(
+            '<h1>Apex room server is online</h1><p>V56 &middot; Be the Monster</p>'
+            '<a href="/PublicServer.json">Download PublicServer.json for Unity</a>'
+        ))
 
     app = web.Application()
     app.router.add_get("/", home)
