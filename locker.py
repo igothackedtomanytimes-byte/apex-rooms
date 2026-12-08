@@ -26,9 +26,14 @@ class Locker:
             coins=db.execute("SELECT coins FROM wallets WHERE player=?",(player,)).fetchone()[0]
             return {"owned": owned, "equipped": equipped, "coins":coins}
 
-    def equip(self, player, item):
+    def equip(self, player, item, effective_owned=None):
         if not isinstance(item, str) or len(item)>40:
             return False
+        if effective_owned is not None:
+            if item and item not in effective_owned:
+                return False
+            with sqlite3.connect(self.path) as db:
+                return db.execute("UPDATE locker_outfits SET equipped=? WHERE player=?",(item,player)).rowcount==1
         with sqlite3.connect(self.path) as db:
             return db.execute("""UPDATE locker_outfits SET equipped=? WHERE player=?
                 AND (?='' OR EXISTS(SELECT 1 FROM locker_items WHERE player=? AND item=?))""",

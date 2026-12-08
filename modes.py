@@ -1,7 +1,9 @@
 import math
 import secrets
 
-FORMS = {"starter_monster": 5000, "og_monster": 12000}
+FORMS = {"starter_monster": 0, "og_monster": 12000, "brute_monster": 8000, "listener_monster": 10000, "hollowjaw_monster": 11000}
+FORM_IDS = ("", "starter_monster", "og_monster", "brute_monster", "listener_monster", "hollowjaw_monster")
+MAPS = ("backrooms", "facility")
 NORMAL, SHAPESHIFTER, INFECTION, TWO_MONSTERS = 1, 2, 3, 4
 DURATIONS = (120, 300, 600)
 VOTING_SECONDS = 20
@@ -9,15 +11,15 @@ WIN_REWARD = 500
 
 
 class Hunt:
-    """One Backrooms vote and round per lobby. Only the room host assigns roles."""
+    """One map, mode and time vote and round per lobby. Only the room host assigns roles."""
 
     def __init__(self):
         self.hunters = {}
         self.survivors = set()
         self.votes = {}
         self.defeated = {}
-        self.ballots = [0] * 7
-        self.end = self.number = self.mode = 0
+        self.ballots = [0] * 9
+        self.end = self.number = self.mode = self.map_index = 0
         self.result = "Vote to start"
 
     def playing(self, player):
@@ -31,21 +33,22 @@ class Hunt:
             raise ValueError("Wait for the next vote")
         if (type(mode) is not int or not NORMAL <= mode <= TWO_MONSTERS
                 or type(seconds) is not int or seconds not in DURATIONS
-                or map_name != "backrooms"):
-            raise ValueError("Select Backrooms, a mode and a time")
-        self.votes[player] = (mode, seconds)
+                or map_name not in MAPS):
+            raise ValueError("Select a map, a mode and a time")
+        self.votes[player] = (mode, seconds, MAPS.index(map_name))
         self.result = ""
 
     def tick(self, members, monsters, now, volunteers):
         if self.mode:
             return self.advance(set(members), monsters, now, volunteers)
 
-        self.ballots = [0] * 7
+        self.ballots = [0] * 9
         for player in list(self.votes):
             if player not in members:
                 del self.votes[player]
                 continue
-            mode, duration = self.votes[player]
+            mode, duration, map_index = self.votes[player]
+            self.ballots[7 + map_index] += 1
             self.ballots[mode - 1] += 1
             self.ballots[4 + DURATIONS.index(duration)] += 1
         if not self.votes:
@@ -54,7 +57,7 @@ class Hunt:
             self.end = 0
             return
         mode = 1 + self.ballots[:4].index(max(self.ballots[:4]))
-        duration = DURATIONS[self.ballots[4:].index(max(self.ballots[4:]))]
+        duration = DURATIONS[self.ballots[4:7].index(max(self.ballots[4:7]))]
         count = 2 if mode == TWO_MONSTERS else 1
         if len(members) <= count:
             self.result = f"Need {count + 1} players"
@@ -66,22 +69,23 @@ class Hunt:
         if now < self.end:
             return
 
-        # Volunteers have priority. Fill any vacancies with round-only
-        # Starter loans. A loan never touches the wallet or inventory.
+        # Draw without replacement. The preferred skin only applies after selection.
         candidates = set(members)
         for _ in range(count):
-            willing = candidates.intersection(volunteers)
-            hunter = secrets.choice(sorted(willing or candidates))
+            hunter = secrets.choice(sorted(candidates))
             self.hunters[hunter] = volunteers.get(hunter, 1)
             candidates.remove(hunter)
+        self.entrants = set(members)
         self.survivors = candidates
         self.mode = mode
+        self.map_index = 1 if self.ballots[8] > self.ballots[7] else 0
         self.number += 1
         self.end = now + duration
         self.votes.clear()
-        self.ballots = [0] * 7
+        self.ballots = [0] * 9
 
     def advance(self, members, monsters, now, volunteers):
+        self.entrants.intersection_update(members)
         self.survivors.intersection_update(members)
         for p in self.hunters.keys() - members:
             del self.hunters[p]
@@ -117,13 +121,19 @@ class Hunt:
         self.hunters = {}
         self.survivors.clear()
         self.defeated.clear()
-        self.mode = self.end = 0
+        self.mode = self.end = self.map_index = 0
         self.result = result
+        if winners and len(self.entrants) < 8:
+            self.result += " / Practice"
+            return set()
+        if winners:
+            self.result += " / 500 pool"
         return winners
 
     def state(self, player, now):
-        mode, seconds = self.votes.get(player, (0, 0))
+        mode, seconds, chosen_map = self.votes.get(player, (0, 0, 0))
         return dict(mode="hunt", roundNumber=self.number, roundMode=self.mode,
+                    roundMap=self.map_index, votedMap=chosen_map,
                     assigned=self.hunters.get(player, 0),
                     spectator=bool(self.mode and not self.playing(player)),
                     remaining=max(0, math.ceil(self.end - now)),

@@ -50,15 +50,16 @@ def application(directory, hostname):
                                  headers={"Content-Disposition": 'attachment; filename="PublicServer.json"'})
 
     async def home(request):
-        return web.Response(content_type="text/html", text=(
-            '<h1>Apex room server is online</h1><p>V56 &middot; Be the Monster</p>'
-            '<a href="/PublicServer.json">Download PublicServer.json for Unity</a>'
-        ))
+        return web.Response(content_type="text/html", text='<h1>Apex room server is online</h1><a href="/PublicServer.json">Download PublicServer.json for Unity</a>')
 
     app = web.Application()
     app.router.add_get("/", home)
     app.router.add_get("/room", connect)
     app.router.add_get("/PublicServer.json", config)
+    from gateway_bridge import install as install_gateway_bridge
+    if not install_gateway_bridge(app, room) and any(k.startswith("APEX_DISCORD_") for k in os.environ):
+        from discord_control import install
+        install(app, room)
     return app
 
 

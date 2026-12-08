@@ -7,8 +7,8 @@ from modes import FREE, PAID, FORMS
 from player_badge_grants import PLAYER_TITLES
 from badges import CATALOG, OWNER_BADGE
 
-TITLES = {"content_creator", "beta_tester", "moderator", "owner", "og", "verified_creator"}
-REVIEWED_AWARDS = {"bronze", "silver", "gold", "verified", "content_creator", "verified_creator", "beta_tester", "moderator", "og"}
+TITLES = {"content_creator", "beta_tester", "moderator", "staff", "admin", "owner", "og", "verified_creator"}
+REVIEWED_AWARDS = {"bronze", "silver", "gold", "verified", "content_creator", "verified_creator", "beta_tester", "moderator", "staff", "admin", "og"}
 TOOLS = {"kick_hammer", "ban_hammer"}
 CATALOGUE = FREE | PAID | set(CATALOG) | TITLES | TOOLS | {OWNER_BADGE, "tide", "ember"}
 BLOCKED = ("fuck", "shit", "bitch", "cunt", "nigger", "nigga", "faggot", "killyourself", "whore", "porn", "nazi")
@@ -53,9 +53,12 @@ class Playtest:
                         if enabled:group.add(item)
                         else:group.discard(item)
         if owner:
-            owned.update(FORMS);owned.update(TOOLS);pins.add(OWNER_BADGE);titles.add("owner")
+            owned.update(FORMS);owned.update(TOOLS);pins.add(OWNER_BADGE);titles.update(("owner","staff","admin"))
         else:
             owned.difference_update(TOOLS|{OWNER_BADGE,"owner"});pins.discard(OWNER_BADGE);titles.discard("owner")
+            if "staff" in titles or "admin" in titles:owned.add("kick_hammer")
+            if "admin" in titles:owned.add("ban_hammer")
+        owned.add("starter_monster")
         return dict(owned=sorted(owned),badges=sorted(pins),titles=sorted(titles))
     def nick(self,account):
         with sqlite3.connect(self.path) as db:

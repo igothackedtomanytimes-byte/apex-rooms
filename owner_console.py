@@ -5,15 +5,27 @@ import re
 import sqlite3
 import time
 from playtest import CATALOGUE, REVIEWED_AWARDS
-from modes import PAID, FREE
+from modes import PAID, FREE, FORMS
 
+ROLES = {"staff_role": "staff", "admin_role": "admin", "clear_role": "player"}
+BUNDLES = {
+    "give_forms": set(FORMS),
+    "give_outfits": (PAID | FREE) - set(FORMS),
+    "give_og": FREE | {"og"},
+}
 ROLE_ITEMS = {"owner", "owner_badge", "kick_hammer", "ban_hammer"}
 PLAYER_FLAGS = {"freeze", "mute", "god", "hidden", "fly", "noclip"}
 OWNER_FLAGS = {"god", "hidden", "fly", "noclip", "speed", "jump", "gravity", "form"}
 ROOM_FLAGS = {"locked", "damage", "music", "keeper", "ai", "keeperfreeze", "keeperspeed", "event", "dummyfreeze", "dummyidle"}
-RANGES = {"speed": (1,3), "jump": (1,3), "gravity": (-1,2), "form": (0,2), "keeperspeed": (1,3)}
+RANGES = {"speed": (1,3), "jump": (1,3), "gravity": (-1,2), "form": (0,len(FORMS)), "keeperspeed": (1,3)}
 LIVE = {"bring", "visit", "heal", "revive", "respawn", "kick", "freeze", "mute"} | OWNER_FLAGS
 TRAVEL = {"forward", "lobby", "shop", "mainmap", "sandbox", "checkpoint", "recall", "tokeep", "callkeep", "spawnpoint"}
+# Remote actions address a real player or their room. Movement that requires the
+# operator's own tracked avatar remains in the wrist menu.
+DISCORD_ROOM_FLAGS = ROOM_FLAGS - {"event"}
+DISCORD_PLAYER_ACTIONS = {"heal","revive","respawn","freeze","mute"}
+DISCORD_ACTIONS = (set(ROLES) | set(BUNDLES) | DISCORD_ROOM_FLAGS | DISCORD_PLAYER_ACTIONS |
+                   {"inspect","logs","bans","grant","remove","coins","ban","unban","kick","announce","restart"})
 PRIVATE_TEST = re.compile(r"(?:hub|sandbox)/ROOM-TEST[A-Z0-9]{4,8}")
 # Every test action is temporary and self-targeted. A code never authorizes
 # wallet, inventory, moderation, or room-wide changes.
@@ -35,7 +47,6 @@ class Console:
 
     def owner(self,account):
         return (account in self.h.peers and account==self.h.policy.owner
-                and (os.environ.get("APEX_OWNER_PROFILE") or account)==account
                 and self.h.public_id(account)==self.h.owner_number)
 
     def testing(self,room):
@@ -81,9 +92,16 @@ class Console:
         queue.append(dict(op=op,item=item,pos=pos))
         del queue[:-32]
 
+    def rank(self, account):
+        if self.owner(account):return 3
+        h = self.h
+        tags = h.playtest.wardrobe(account,h.lockers,h.badge_store,False)["titles"]
+        return 2 if "admin" in tags else 1 if "staff" in tags else 0
+
     def run(self,sender,room,req):
         h=self.h
-        if room!=h.lobbies.get(sender) or not self.allowed(sender):
+        delegated = req.get("op") in ("kick","ban") and not self.owner(sender)
+        if room!=h.lobbies.get(sender) or not (delegated or self.allowed(sender)):
             raise ValueError("Owner access required")
         if req.get("mode") and req["mode"]!=room:
             raise ValueError("Room changed. Select the action again")
@@ -91,26 +109,67 @@ class Console:
         value=req.get("seconds",0);item=req.get("item") or "";nonce=req.get("nonce","")
         if not all(isinstance(v,str) for v in (op,ident,item,nonce)) or not re.fullmatch(r'[a-f0-9]{32}',nonce) or type(value)!=int or len(item)>120:
             raise ValueError("Invalid command")
-        if not self.owner(sender) and (op not in TEST_ACTIONS or ident!=h.public_id(sender)):
+        if delegated:
+            rank = self.rank(sender)
+            target = next((p for p,r in h.lobbies.items() if r==room and h.public_id(p)==ident),None)
+            if not rank or not target or self.rank(target)>=rank:
+                raise ValueError("No moderation access to this player")
+            if op=="ban" and (rank<2 or value!=3600):
+                raise ValueError("Admin bans must be one hour")
+        elif not self.owner(sender) and (op not in TEST_ACTIONS or ident!=h.public_id(sender)):
             raise ValueError("Only the authenticated owner can do that")
+        return self._execute(sender,room,op,ident,value,item,nonce)
+
+    def discord(self, actor, nonce, op, ident="", value=0, item=""):
+        """Called only by the signed Discord endpoint after its guild and owner checks."""
+        if op not in DISCORD_ACTIONS or not re.fullmatch(r"[0-9]{17,20}",actor):
+            raise ValueError("Unavailable Discord action")
+        if op not in {"logs","bans"} and not re.fullmatch(r"[0-9]{6,10}",ident):
+            raise ValueError("Use the permanent APEX player ID shown on Y")
+        if not re.fullmatch(r"[0-9a-f]{32}",nonce) or type(value)!=int or not isinstance(item,str) or len(item)>120:
+            raise ValueError("Invalid command")
+        if ident==self.h.owner_number and op in {"kick","ban","mute","freeze"}:
+            raise ValueError("The game owner is protected")
+        if op in {"grant","remove"} and item in {"staff","admin"}:
+            raise ValueError("Use the role command to change player rank")
+        return self._execute("discord:"+actor,"",op,ident,value,item,nonce,external=True)
+
+    def _execute(self,sender,room,op,ident,value,item,nonce,external=False):
+        h=self.h
+        timeout=.25 if external else 5
+        if op=="inspect":
+            with sqlite3.connect(h.database,timeout=timeout) as db:
+                row=db.execute("SELECT account FROM player_ids WHERE public_id=?", (ident,)).fetchone()
+                if not row:raise ValueError("Unknown permanent ID")
+                target=row[0]
+            rank="Owner" if target==h.policy.owner and ident==h.owner_number else ("Player","Staff","Admin","Owner")[self.rank(target)]
+            coins=h.lockers.load(target)["coins"]
+            return dict(message=f"{ident} / {rank} / {coins} coins")
         if op=="logs":
-            with sqlite3.connect(h.database) as db:
+            with sqlite3.connect(h.database,timeout=timeout) as db:
                 rows=db.execute("SELECT op,target,detail FROM apex_action_log ORDER BY rowid DESC LIMIT 6").fetchall()
             return dict(message="Recent owner actions",history=[" ".join(str(s) for s in row if s) for row in rows])
         if op=="bans":
-            with sqlite3.connect(h.database) as db:
+            with sqlite3.connect(h.database,timeout=timeout) as db:
                 rows=db.execute("SELECT p.public_id FROM fern_bans b JOIN player_ids p ON p.account=b.account WHERE b.expiry=-1 OR b.expiry>? ORDER BY p.public_id",(time.time(),)).fetchall()
             return dict(message="Active bans",banned=[row[0] for row in rows])
         members=[k for k,v in h.lobbies.items() if v==room]
-        roomstate=self.state(room)
         flags=None;effect=None;refresh=False;balance=None
-        with sqlite3.connect(h.database) as db:
+        with sqlite3.connect(h.database,timeout=timeout) as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM apex_action_log WHERE sender=? AND nonce=?",(sender,nonce)).fetchone():
                 return dict(message="Already applied")
             row=db.execute("SELECT account FROM player_ids WHERE public_id=?",(ident,)).fetchone()
             if not row:raise ValueError("Unknown permanent ID")
             target=row[0]
+            if external:
+                room=h.lobbies.get(target,"")
+                members=[p for p,r in h.lobbies.items() if r==room and p not in h.parked]
+                if op in ROOM_FLAGS | {"announce","restart"} and target not in members:
+                    raise ValueError("Choose a player currently in the room")
+                if op=="damage" and room.startswith("hunt/"):
+                    raise ValueError("Round rules control damage in Be the Monster")
+            roomstate=self.state(room) if room else {}
             if op in LIVE and target not in members:raise ValueError("Player is outside this room")
             if op in OWNER_FLAGS and target!=sender:raise ValueError("Self control only")
             if op in {"ban","kick","mute","freeze"} and target==sender:raise ValueError("Select another player")
@@ -120,6 +179,17 @@ class Console:
                 if op in {"dummyidle","dummyfreeze"} and not room.startswith("sandbox/"):raise ValueError("Enter Sandbox first")
                 if op=="event" and room.startswith("sandbox/"):raise ValueError("Start the event in the main lobby")
                 flags=roomstate if op in ROOM_FLAGS else self.flags.setdefault(target,{})
+            elif op in ROLES:
+                if ident==h.owner_number:raise ValueError("Owner access is bound to this account")
+                for role in ("admin","staff"):
+                    db.execute("INSERT OR REPLACE INTO owner_awards VALUES(?,?,?,0)",
+                               (target,role,int(ROLES[op]==role)))
+                refresh=True
+            elif op in BUNDLES:
+                for award in BUNDLES[op]:
+                    table="owner_awards" if award in REVIEWED_AWARDS else "test_access"
+                    db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,1,0)",(target,award))
+                refresh=True
             elif op in {"grant","remove"}:
                 if item in ROLE_ITEMS:raise ValueError("Reserved for the owner")
                 if item not in CATALOGUE or not 0<=value<=31536000:raise ValueError("Unavailable award")
@@ -174,9 +244,11 @@ class Console:
                 for queue in h.audio.values():queue[:]=[entry for entry in queue if entry["id"]!=ident]
         if refresh and target in h.peers:h.refresh.add(target)
         if balance is not None and target in h.peers:h.balances[target]=balance
-        if effect=='disconnect' and target in h.peers:h.peers[target].close()
+        if effect=='disconnect' and target in h.peers:h.disconnect(target)
         if effect=='recover':
-            h.monsters.wounds.pop(target,None);h.monsters.vitals.pop(target,None);self.signal(target,op)
+            h.throws.reset(target)
+            h.monsters.forget(target)
+            self.signal(target,op)
         if effect=='relocate':
             recipient=target if op=="bring" else sender;anchor=position[:3]
             self.landings[recipient]=(anchor,time.monotonic()+4)
@@ -194,6 +266,10 @@ class Console:
             roomstate['round']+=1;h.doors[room]=False
             for k in members:
                 h.monsters.forget(k);self.signal(k,'restart')
+        if op in ROLES or op in BUNDLES:
+            result = "Role: "+ROLES[op].upper() if op in ROLES else "Unlocked "+op[5:].upper()
+            if target in h.peers:self.signal(target,"announce",result)
+            return dict(message=ident+" / "+result)
         if op in ("grant","remove"):
             label=item.replace("_"," ").upper()
             if op=="grant":
