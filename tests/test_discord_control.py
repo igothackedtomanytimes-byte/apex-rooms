@@ -77,7 +77,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             event[field]="123400000000000005" if field=="guild_id" else {"user":{"id":APP}}
             self.assertIn("Only the configured", (await (await self.post(event)).json())["data"]["content"])
         with sqlite3.connect(self.db) as db:self.assertEqual(db.execute("select count(*) from apex_action_log").fetchone()[0],0)
-        self.assertIn("V64",await self.cmd("status"))
+        self.assertIn("V67",await self.cmd("status"))
         ac=self.event("give",{"item":"santa"});ac["type"]=4;ac["data"]["options"][0]["options"][0]["focused"]=True
         self.assertEqual((await (await self.post(ac)).json())["data"]["choices"][0]["value"],"og_monster")
         with patch.object(dc,"CATALOGUE",dc.CATALOGUE|{"future_shoes"}):

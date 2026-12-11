@@ -13,7 +13,7 @@ import ssl
 import time
 from pathlib import Path
 from coin_store import CoinStore
-from playtest import Playtest, clean, specimen, CATALOGUE, REVIEWED_AWARDS
+from playtest import Playtest, clean, specimen, take_specimen, lab_gift, CATALOGUE, REVIEWED_AWARDS
 from modes import Hunt, BITS, CARRY, PAID, FORMS, FORM_IDS, WIN_REWARD, SHAPESHIFTER, INFECTION
 from monster import MonsterRoom, pose_reach
 from throws import Projectiles
@@ -24,6 +24,7 @@ from pose_guard import PoseGuard
 from fern_owner import OwnerModeration
 from owner_console import Console
 
+MAX_WING_LENGTH = 12288
 OWNER_ID = "22409384"
 RESUME_SECONDS = 15
 
@@ -41,7 +42,7 @@ def room_access(pose, area, owner, titles):
         if zone != area:
             return False
         role = "staff" if dx < -2.5 else "admin" if dx < 2.5 else "owner"
-        return owner or role != "owner" and role in titles
+        return owner or "delegated_owner" in titles or role != "owner" and (role in titles or "co_owner" in titles)
     return True
 
 
@@ -69,6 +70,7 @@ class Room:
         self.throws=Projectiles(self)
         self.hunts={}
         self.specimens={}
+        self.lab_flights={}
         self.machine_times={}
         self.gifts_everyone=False
         self.playtest=Playtest(database)
@@ -202,6 +204,7 @@ class Room:
         if name in self.parked:
             self.parked.pop(name)["timer"].cancel()
         self.console.leave(name)
+        self.lab_flights.pop(name,None)
         self.throws.reset(name)
         self.monsters.forget(name)
         previous = self.lobbies.get(name)
@@ -224,13 +227,15 @@ class Room:
             else:
                 wing_cache[who] = (wire, now)
         form = self.monsters.forms.get(who, 0)
+        parcel=self.lab_flights.get(who)
+        flight=parcel["flight"] if parcel and now-parcel["stamp"]<.85 and form==2 else self.throws.view(who)
         return dict(
             vital=self.monsters.snapshot(who, now), damage=self.monsters.damage(who, now),
             hidden=bool(self.console.flag(who, "hidden")), god=bool(self.console.flag(who, "god")),
             keeperOwner=self.console.owner(who), consoleAccess=self.console.allowed(who),
             spectator=bool(hunt and hunt.mode and not hunt.playing(who)), form=form, wing=wire,
             title=self.titles.get(who, ""), id=self.public_id(who), nick=self.names[who],
-            snow=self.snow.get(who,0), p=self.poses.get(who), stamp=self.pose_times.get(who, 0), flight=self.throws.view(who),
+            snow=self.snow.get(who,0), p=self.poses.get(who), stamp=self.pose_times.get(who, 0), flight=flight,
             originals=self.originals.get(who, 0), carry=self.carry.get(who, 0),
             gear=self.gear.get(who, 0), equipped="" if form else self.outfits.get(who, ""),
             badge="" if form else self.badge_slots.get(who, ""))
@@ -324,7 +329,7 @@ class Room:
             if inventory["equipped"] not in ward["owned"]:
                 inventory["equipped"]=""
             self.outfits[name]=inventory["equipped"]
-            recovery = {"winter": True}
+            recovery = {"winter": True,"labVersion":2}
             if resume:
                 hunt = self.tick_room(initial)
                 if hunt:
@@ -379,13 +384,9 @@ class Room:
                         if target is None:
                             await reply(error="Friend is offline");continue
                         destination=self.lobbies[target]
-                        if destination.startswith("sandbox/"):
-                            await reply(error="Sandbox is a solo session");continue
                         if "/ROOM-" in destination:
                             await reply(error="Ask your friend for the private room code");continue
                         code=destination
-                    elif selected=="sandbox":
-                        code="sandbox/SOLO-"+self.public_id(name)
                     elif action=="mode" and current.startswith("SOLO-"):
                         code=return_room if return_room.startswith(selected+"/") else self.match(name,selected)
                     elif action=="create":
@@ -415,6 +416,7 @@ class Room:
                         return_room=self.lobbies[name]
                     guard=PoseGuard();arrival=None;seen_spec={};phase=None
                     self.throws.reset(name)
+                    self.lab_flights.pop(name,None)
                     violations=0
                     if wing_cache is not None:
                         wing_cache.clear()
@@ -658,7 +660,8 @@ class Room:
                             self.throws.input(name,form,p,room,guard.updated,req.get("toss"))
                         else:
                             self.throws.held.pop(name,None)
-                        wire=req.get("wing");self.wing[name]=wire if isinstance(wire,str) and len(wire)<4800 else ""
+                        wire = req.get("wing")
+                        self.wing[name] = wire if isinstance(wire,str) and len(wire)<=MAX_WING_LENGTH else ""
                         violations=0
                     elif (not admitted and guard.position and
                           not room_access(guard.position, area, game_owner, titles) and
@@ -697,21 +700,48 @@ class Room:
                 state=hunt.state(name,time.monotonic()) if hunt else dict(mode="sandbox")
                 if room.startswith("sandbox/"):
                     records=self.specimens.setdefault(room,{})
-                    incoming=req.get("spec");rejected=[]
+                    incoming=req.get("spec");rejected=[];retired=[]
+                    now=time.monotonic()
+                    if req.get("labTick"):
+                        connected={self.public_id(member) for member in self.peers
+                                   if self.lobbies.get(member)==room and member not in self.parked}
+                        pose=self.poses.get(name)
+                        if self.monsters.forms.get(name)==2 and pose and pose[32]>=.5:
+                            flight=lab_gift(self.lab_flights.get(name),req.get("labFlight"),pose[14:17],now)
+                            if flight:self.lab_flights[name]=flight
+                        elif self.monsters.forms.get(name)!=2:self.lab_flights.pop(name,None)
+                        claim=req.get("labClaim")
+                        for record in records.values():
+                            if record.get("writer") not in connected or record.get("id")==claim:
+                                take_specimen(record,player_number,pose,connected,now)
                     if isinstance(incoming,list) and not self.console.state(room)["dummyfreeze"]:
                         for update in sorted((d for d in incoming[:16] if isinstance(d,dict)),key=lambda d:not d.get("gone")):
                             if update.get("writer")!=player_number:continue
-                            if not specimen(records,update) and isinstance(update.get("id"),str) and update["id"] not in records:rejected.append(update["id"])
+                            ident=update.get("id")
+                            if not isinstance(ident,str):continue
+                            before=records.get(ident)
+                            # Room members can reset a specimen. All other edits come from the
+                            # headset currently simulating it, using the server's handoff revision.
+                            if update.get("gone") is True and update.get("managed") is True:
+                                if before and before.get("managed") and not before["gone"]:
+                                    before.update(gone=True,v=before["v"]+1,writer=player_number)
+                                retired.append(ident)
+                                continue
+                            if not specimen(records,update):
+                                if ident not in records:rejected.append(ident)
+                                elif before and before.get("managed"):seen_spec.pop(ident,None)
                     if rejected:state["rejected"]=rejected
+                    if retired:state["retired"]=retired
                     if req.get("labTick"):
                         changed=[]
                         for ident,d in records.items():
                             revision=(d['v'],d['writer'])
                             if seen_spec.get(ident)!=revision:
-                                if not d['gone'] or ident in seen_spec:changed.append(d)
+                                if not d['gone'] or ident in seen_spec:changed.append({k:value for k,value in d.items() if not k.startswith('_')})
                                 seen_spec[ident]=revision
                         state["spec"]=changed
                 if time.monotonic()>=next_inventory or name in self.refresh:
+                    state.update(self.console.permissions(name))
                     next_inventory=time.monotonic()+1;self.refresh.discard(name)
                     ward=self.playtest.wardrobe(name,self.lockers,self.badge_store,game_owner)
                     if self.wardrobes[name]!=ward:state.update(ward)
@@ -816,7 +846,7 @@ def main():
     ctx.load_cert_chain("room.crt","room.key")
     print("Device pin:",hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path("room.crt").read_text())).hexdigest(),flush=True)
     async def run():
-        server=await asyncio.start_server(room.serve,args.host,args.port,ssl=ctx,limit=16384)
+        server=await asyncio.start_server(room.serve,args.host,args.port,ssl=ctx,limit=32768)
         async with server: await server.serve_forever()
     asyncio.run(run())
 if __name__=="__main__": main()

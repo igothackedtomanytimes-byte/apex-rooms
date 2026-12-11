@@ -5,13 +5,7 @@ from monster import sub, dot, packet
 from chase import clear
 
 
-def along(a, b, t):
-    return tuple(p+(q-p)*t for p, q in zip(a, b))
-
-
-def unit(direction):
-    length = max(.001, math.sqrt(dot(direction, direction)))
-    return tuple(x / length for x in direction)
+from body_contact import along, cross, unit, cut_descriptor
 
 
 @dataclass
@@ -105,28 +99,54 @@ class Projectiles:
         start=last[2] if last and last[1]==3 and now-last[0]<.20 and math.dist(last[2],tip)<.65 else tip
         count=max(1,math.ceil(math.dist(tip,start)/.05))
         occupied={s.target for s in self.items.values() if s.stage==3}
+        candidates=[]
         for name in sorted(self.host.hunts[room].survivors-occupied):
             v=self.host.poses.get(name)
             if (not v or math.dist(tip,v[:3])>1.80 or self.host.console.flag(name,"god")
                     or (self.combat.snapshot(name,now) or {}).get("down") or not clear(p[:3],v[:3],room)):
                 continue
-            links=list(self.links(name,v,now))
-            for step in range(1,count+1):
-                point=along(start,tip,step/count)
-                if not clear(p[14:17],point,room) or not clear(point,v[:3],room):
+            candidates.append((name,v,list(self.links(name,v,now))))
+        for step in range(count+1):
+            point=along(start,tip,step/count)
+            if not clear(p[14:17],point,room):
+                continue
+            nearest=None
+            for name,v,links in candidates:
+                if not clear(point,v[:3],room):
                     continue
                 for link,a,b,radius in links:
                     line=sub(b,a)
                     u=max(0.,min(1.,dot(sub(point,a),line)/max(.00001,dot(line,line))))
-                    if math.dist(point,along(a,b,u))>radius+.018:
+                    if link>=2 and u>=self.remaining_link(name,link):
                         continue
-                    slicing=p[24]>=.45
-                    stage,duration,energy=(6,.36,24) if slicing else (3,2.4,36)
-                    self.items[who]=Flight(3,tip,axis,now,now+duration,stage,name,link,u,sub(v[:3],point))
-                    self.injure(name,v,point,(0,1,2,2,3,3)[link],energy,now)
-                    self.held[who]=None
-                    self.cooldown[who]=now+1.2
-                    return
+                    distance=math.dist(point,along(a,b,u))
+                    if distance>radius+.018:
+                        continue
+                    score=distance/radius
+                    if nearest is None or score<nearest[0]:
+                        nearest=(score,name,v,link,a,b,u)
+            if nearest is None:
+                continue
+            _,name,v,link,a,b,u=nearest
+            slicing=p[24]>=.45
+            stage,duration,energy=(6,.36,24) if slicing else (3,2.4,36)
+            self.items[who]=Flight(3,tip,axis,now,now+duration,stage,name,link,u,sub(v[:3],point))
+            self.injure(name,v,point,(0,1,2,2,3,3)[link],energy,now)
+            if slicing:
+                state=self.combat.vitals[name]
+                cuts=state.setdefault("cuts",[])
+                if len(cuts)<6:
+                    front=self.combat.anchors(name,v)[4]
+                    cuts.append(cut_descriptor(link,a,b,u,point,axis,sub(tip,start),front,state["seq"]))
+                    if link>=2:
+                        bit=256 if link<4 else 512
+                        state["cut_mask"]=state.get("cut_mask",0)|bit
+                        self.combat._mark(name,bit,now)
+                        self.combat._release(name)
+                    state.update(leak=min(4.,state["leak"]+1.),bleed_end=max(state["bleed_end"],now+24))
+            self.held[who]=None
+            self.cooldown[who]=now+1.2
+            return
 
     def food(self, who, p, room, now):
         """Offer a bite only on visible contact. A two-handed hold takes precedence."""
@@ -182,10 +202,21 @@ class Projectiles:
             v.update(fatal=True,wake=now+8,stability=0)
         v.update(eater=self.host.public_id(who),eaten=bit)
 
+    def remaining_link(self, who, link):
+        end=1.001
+        for cut in self.combat.vitals.get(who,{}).get("cuts",()):
+            prior=cut["link"]
+            if cut.get("crush"):continue
+            if prior==link:
+                end=min(end,cut["t"])
+            elif link in (3,5) and prior==link-1:
+                return 0.
+        return end
+
     def links(self, who, p, now):
         _,head,chest,shoulders,front = self.combat.anchors(who,p)
         yield 0,head,head,.17
-        yield 1,chest,chest,.22
+        yield 1,(chest[0],chest[1]-.12,chest[2]),along(*shoulders,.5),.185
         missing=self.combat.damage(who,now)
         for i in range(2):
             if p[31+i]<.5 or missing & (2<<i):
@@ -196,7 +227,12 @@ class Projectiles:
                 elbow=along(shoulders[i],wrist,.5)
                 segments=((shoulders[i],elbow),(elbow,wrist))
             for j,(a,b) in enumerate(segments):
-                yield 2+2*i+j,a,b,.085
+                link=2+2*i+j
+                limit=self.remaining_link(who,link)
+                if limit<=0:
+                    continue
+                # Keep the full segment for fractions in the stored cut frame.
+                yield link,a,b,.085
 
     def injure(self, who, pose, point, region, energy, now, burst=False):
         _,_,_,shoulders,front=self.combat.anchors(who,pose)
@@ -258,8 +294,10 @@ class Projectiles:
                     else:
                         shot.p=nxt
                 if shot.form==2:
-                    near={name:(v,links[1][1],math.dist(links[1][1],shot.p))
-                          for name,(v,links) in targets.items() if clear(shot.p,links[1][1],room)}
+                    near={}
+                    for name,(pose,links) in targets.items():
+                        chest=self.combat.anchors(name,pose)[2]
+                        if clear(shot.p,chest,room):near[name]=(pose,chest,math.dist(chest,shot.p))
                     if any(d<1.45 for _,_,d in near.values()):
                         shot.stage=4
                         shot.expires=now+.66

@@ -63,3 +63,61 @@ def clear(actor, target, room=None):
             if intersects(x, z, dx, dz, box, actor[1], target[1] - actor[1], lift):
                 return False
     return True
+
+def sweep_body(probes, velocity, room):
+    """First contact of the released pose with the arena, including the moving shutter."""
+    dt=1/45
+    offset=(0.,0.,0.)
+    vx,vy,vz=velocity
+
+    def entry(p, delta, low, high):
+        near=-math.inf
+        far=1.
+        normal=(0.,0.,0.)
+        for axis in range(3):
+            d=delta[axis]
+            if abs(d)<1.e-9:
+                if not low[axis]<=p[axis]<=high[axis]:return None
+                continue
+            a,b=(low[axis]-p[axis])/d,(high[axis]-p[axis])/d
+            if a>b:a,b=b,a
+            if a>near:
+                near=a
+                normal=tuple((-1. if d>0 else 1.) if i==axis else 0. for i in range(3))
+            far=min(far,b)
+            if near>far:return None
+        return (max(0.,near),normal) if -.003<=near<=1. else None
+
+    for step in range(45):
+        delta=(vx*dt,vy*dt-.5*9.81*dt*dt,vz*dt)
+        first=None
+        for start,radius,region in probes:
+            p=tuple(a+b for a,b in zip(start,offset))
+            ends=tuple(a+b for a,b in zip(p,delta))
+            possible=set()
+            for tile in cells(min(p[0],ends[0])-radius,min(p[2],ends[2])-radius,
+                              max(p[0],ends[0])+radius,max(p[2],ends[2])+radius):
+                possible.update(tuple(box) for box in walls.get(tile,()))
+            hits=[]
+            if p[1]>=radius and ends[1]<=radius:
+                hits.append(((radius-p[1])/delta[1],(0.,1.,0.)))
+            for box in possible:
+                lift=0.
+                if len(box)>6 and box[6]=="bypass" and room in release_times:
+                    lift=min(2.73,(time.monotonic()-release_times[room])*3.4)
+                hit=entry(p,delta,(box[0]-radius,box[4]+lift-radius,box[1]-radius),
+                                   (box[2]+radius,box[5]+lift+radius,box[3]+radius))
+                if hit:hits.append(hit)
+            for fraction,normal in hits:
+                if first is not None and fraction>=first[0]:continue
+                speed=max(0.,-(vx*normal[0]+(vy-9.81*dt*fraction)*normal[1]+vz*normal[2]))
+                if speed<=.01:continue
+                # Convert the wall contact back into the released avatar's frame.
+                point=tuple(a-b*radius for a,b in zip(start,normal))
+                first=fraction,point,region,tuple(-n for n in normal),speed
+        if first:
+            f,point,region,n,speed=first
+            return (step+f)*dt,point,region,n,speed
+        offset=tuple(a+b for a,b in zip(offset,delta));vy-=9.81*dt
+    return None
+

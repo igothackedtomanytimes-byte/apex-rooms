@@ -45,7 +45,9 @@ def command_schema():
         ("give","Grant an item, monster, title or badge",[PLAYER,ITEM,option("minutes","Optional grant duration in minutes",4,False,min_value=1,max_value=525600)]),
         ("remove","Revoke an award",[PLAYER,ITEM]),
         ("bundle","Grant a group of game items",[PLAYER,option("group","Award bundle",choices=choices(BUNDLE_OPS))]),
-        ("role","Set an in-game moderation rank",[PLAYER,option("rank","Game rank",choices=choices(ROLE_OPS))]),
+        ("grantmenu","Grant timed menu access",[PLAYER,option("menu","Menu",choices=choices({"owner","moderator"})),option("minutes","Minutes, zero for permanent",4,min_value=0,max_value=525600)]),
+        ("revokemenu","Revoke menu access",[PLAYER,option("menu","Menu",choices=choices({"owner","moderator"}))]),
+        ("role","Set an in-game moderation rank",[PLAYER,option("rank","Game rank",choices=choices(ROLE_OPS)),option("minutes","Optional duration",4,False,min_value=0,max_value=525600)]),
         ("coins","Add or subtract APEX coins from the stored wallet",[PLAYER,option("amount","Signed coin amount",4,min_value=-1000000,max_value=1000000)]),
         ("kick","Disconnect an online player",[PLAYER]),
         ("ban","Ban an APEX player, including offline players",[PLAYER,option("minutes","Duration in minutes, or 0 for permanent",4,min_value=0,max_value=525600)]),
@@ -61,7 +63,7 @@ def command_schema():
                 options=[dict(type=1,name=n,description=d,options=opts) for n,d,opts in defs])
 
 def available():
-    return sorted(CATALOGUE - ROLE_ITEMS - {"staff","admin"})
+    return sorted(CATALOGUE - ROLE_ITEMS - {"staff","admin","delegated_owner","co_owner"})
 
 def label(item):
     return f"{ALIASES[item]} ({item})" if item in ALIASES else item
@@ -118,7 +120,8 @@ class DiscordControl:
             value=minutes*60
             if sub=="remove" and item=="starter_monster":
                 raise ValueError("The starter monster is included for every player")
-        elif sub=="role":op=ROLE_OPS[args["rank"]]
+        elif sub=="role":op,value=ROLE_OPS[args["rank"]],args.get("minutes",0)*60
+        elif sub in ("grantmenu","revokemenu"):item,value=args["menu"],args.get("minutes",0)*60
         elif sub=="bundle":op=BUNDLE_OPS[args["group"]]
         elif sub=="coins":value=args["amount"]
         elif sub=="ban":

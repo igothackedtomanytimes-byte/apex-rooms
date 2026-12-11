@@ -23,7 +23,7 @@ from badges import CATALOG as BADGES
 LOG = logging.getLogger(__name__)
 MAX_BODY = 16384
 META_FIELDS = {"request_id", "guild_id", "actor_id", "action", "reason"}
-MUTATIONS = {"give", "remove", "bundle", "role", "coins", "kick", "ban", "unban",
+MUTATIONS = {"grantmenu","revokemenu","give", "remove", "bundle", "role", "coins", "kick", "ban", "unban",
              "live", "announce", "room", "restart"}
 TRANSIENT = {"kick", "live", "announce", "room", "restart"}
 
@@ -179,7 +179,9 @@ class GatewayBridge:
             op = "grant" if action == "give" else "remove"
             value = body.get("minutes", 0) * 60
         elif action == "role":
-            op = dc.ROLE_OPS[body["rank"]]
+            op, value = dc.ROLE_OPS[body["rank"]], body.get("minutes",0)*60
+        elif action in {"grantmenu","revokemenu"}:
+            item, value = body["menu"],body.get("minutes",0)*60
         elif action == "bundle":
             op = dc.BUNDLE_OPS[body["group"]]
         elif action == "coins":

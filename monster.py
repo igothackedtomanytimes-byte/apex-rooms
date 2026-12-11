@@ -1,5 +1,7 @@
 """Resolve injuries from accepted room poses. Comfort effects are local only."""
 import math
+from body_contact import sub, dot, local, middle, packet, unit, along, cut_descriptor
+from chase import sweep_body
 from dataclasses import dataclass
 from chase import clear
 
@@ -30,25 +32,17 @@ def pose_reach(form):
     return 1.85 if form else 1.05
 
 
-def sub(a, b):
-    return tuple(x - y for x, y in zip(a, b))
-
-
-def dot(a, b):
-    return sum(x*y for x, y in zip(a, b))
-
-
-def local(p, front):
-    x, y, z = p
-    return x*front[2]-z*front[0], y, x*front[0]+z*front[2]
-
-
-def middle(a, b):
-    return tuple((x+y)*.5 for x, y in zip(a, b))
-
-
-def packet(vector):
-    return {axis: round(value, 3) for axis, value in zip("xyz", vector)}
+def wrist_offset(pose, hand, vector, inverse=False):
+    start = 10 + hand * 7
+    x, y, z, w = pose[start:start+4]
+    norm = math.sqrt(x*x + y*y + z*z + w*w)
+    if norm < .001:
+        return vector
+    sign = -1 if inverse else 1
+    x, y, z, w = x*sign/norm, y*sign/norm, z*sign/norm, w/norm
+    a, b, c = vector
+    u, v, t = 2*(y*c-z*b), 2*(z*a-x*c), 2*(x*b-y*a)
+    return (a+w*u+y*t-z*v, b+w*v+z*u-x*t, c+w*t+x*v-y*u)
 
 
 def segment(p, a, b):
@@ -71,6 +65,8 @@ class Pull:
     pressure_since: float = None
     region: int = 1
     carry_offset: tuple = (0., 0., 0.)
+    launch: tuple = ()
+    launch_at: float = 0.
 
 
 class MonsterRoom:
@@ -85,6 +81,8 @@ class MonsterRoom:
         self.reach_until = {}
         self.fists = {}
         self.crush_ready = {}
+        self.throws = {}
+        self.launch_seq = 0
 
     def forget(self, who):
         self.pause(who)
@@ -100,6 +98,12 @@ class MonsterRoom:
                 self.grabs.pop(owner, None)
 
     def pause(self, who):
+        self.throws.pop(who,None)
+        self.vitals.get(who,{}).pop("launch_at",None)
+        for target,event in list(self.throws.items()):
+            if event[1]==who:
+                self.throws.pop(target,None)
+                self.vitals.get(target,{}).pop("launch_at",None)
         self.reach_until.pop(who, None)
         self.live.pop(who, None)
         self.joints.pop(who, None)
@@ -121,8 +125,8 @@ class MonsterRoom:
         bits, end = self.wounds.get(who, (0, 0))
         if now >= end:
             self.wounds.pop(who, None)
-            return 0
-        return bits
+            return self.vitals.get(who, {}).get("cut_mask", 0)
+        return bits | self.vitals.get(who, {}).get("cut_mask", 0)
 
     def _state(self, target, now):
         if target not in self.vitals:
@@ -136,6 +140,13 @@ class MonsterRoom:
         v = self.vitals.get(who)
         if not v:
             return
+        event=self.throws.get(who)
+        if event and now>=event[0]:
+            self.throws.pop(who,None)
+            _,owner,pose,contact,region,normal,speed,form=event
+            if not v['wake'] and who in self.live:
+                self._injure(who,region,min(40.,speed*speed*.75),now)
+                self.impact(who,pose,contact,region,normal,speed,form,now)
         previous = v['updated']
         # Integrate by wall clock, regardless of the number of peers taking snapshots.
         flowing = max(0, min(now, v['bleed_end']) - previous)
@@ -158,7 +169,7 @@ class MonsterRoom:
                 self.vitals.pop(who)
                 return
             # A knockout is not a respawn. Keep the opened chest and limb injuries.
-            if not self.damage(who, now) & (SEVERE | CHEST):
+            if not v.get('cuts') and not self.damage(who, now) & (SEVERE | CHEST):
                 self.wounds.pop(who, None)
                 v.update(blood=max(65., v['blood']), leak=0., bleed_end=0.)
             v.update(values=[n // 2 for n in v['values']],
@@ -167,7 +178,7 @@ class MonsterRoom:
         if not v['wake']:
             rest = max(0, now - max(previous, v['hit'] + 2))
             v['stability'] = min(100., v['stability'] + rest * 16)
-            if not v['leak'] and now - max(v['hit'], v['touch']) >= 30:
+            if not v.get('cuts') and not v['leak'] and now - max(v['hit'], v['touch']) >= 30:
                 self.vitals.pop(who)
                 self.wounds.pop(who, None)
 
@@ -180,6 +191,12 @@ class MonsterRoom:
                     stability=round(v['stability']), down=bool(v['wake']), dead=v['fatal'],
                     seq=v['seq'], region=v['region'], force=v['force'],
                     stretch=0, eaten=v.get("eaten",0), eater=v.get("eater",""), burst=v.get("burst",False), puncture=v.get("puncture",False))
+        if "launch_at" in v and 0<=now-v["launch_at"]<1.1:
+            state.update(tossSeq=v["launch_seq"],tossVelocity=packet(v["launch_velocity"]),tossAge=round(now-v["launch_at"],3),tossOrigin=packet(v["launch_origin"]),
+                         tossDuration=v["launch_duration"],tossStops=v["launch_stops"])
+        if v.get("cuts"):
+            state["cuts"] = list(v["cuts"])
+            state["cutMask"] = v.get("cut_mask", 0)
         if "contact" in v:
             state.update(localized=True, contact=v["contact"])
         if "tear" in v and self.damage(who, now) & v["tear"]["part"]:
@@ -190,7 +207,8 @@ class MonsterRoom:
             if grab and grab.target == who and not grab.spent and not v['wake']:
                 state.update(holder=self.public_id(holder) if self.public_id else holder,
                              holdHand=grab.hand, holdPart=grab.part, grip=packet(grab.contact),
-                             carryOffset=packet(grab.carry_offset),
+                             carryOffset=packet(wrist_offset(self.live[holder][1], grab.hand, grab.carry_offset)),
+                             wristOffset=packet(grab.carry_offset), wristCarry=grab.part == BODY,
                              direction=v["direction"], stretch=v["stretch"])
         if "crusher" in v and now < self.crush_ready.get(v["crusher"], 0):
             crusher = v["crusher"]
@@ -261,6 +279,69 @@ class MonsterRoom:
                 opening = CHEST
         self._injure(target, region, strength, now, opening)
         return True
+
+    @staticmethod
+    def crush_speed(form):
+        return 3.65 if form==5 else 4.8
+
+    def segments(self,who,p):
+        _,head,chest,shoulders,_=self.anchors(who,p)
+        yield 0,head,head,.155
+        yield 1,(chest[0],chest[1]-.12,chest[2]),middle(*shoulders),.17
+        for side in range(2):
+            if p[31+side]<.5 or self.damage(who,self.live.get(who,(None,None,0))[2])&(2<<side):continue
+            wrist=p[7+7*side:10+7*side]
+            arm=self._arm(who,side,shoulders[side],wrist)
+            if len(arm)==1:
+                elbow=middle(shoulders[side],wrist)
+                arm=((shoulders[side],elbow),(elbow,wrist))
+            for j,(a,b) in enumerate(arm):yield 2+side*2+j,a,b,.083
+
+    def impact(self,who,pose,point,region,normal,speed,form,now):
+        v=self.vitals[who];cuts=v.setdefault("cuts",[])
+        if len(cuts)>=6:return
+        candidates=[]
+        for link,a,b,r in self.segments(who,pose):
+            if (0,1,2,2,3,3)[link]!=region:continue
+            d=sub(b,a);u=max(0.,min(1.,dot(sub(point,a),d)/max(1.e-8,dot(d,d))))
+            candidates.append((math.dist(point,along(a,b,u)),link,a,b,u))
+        if not candidates:return
+        _,link,a,b,u=min(candidates,key=lambda entry:entry[0])
+        _,_,_,shoulders,front=self.anchors(who,pose)
+        from body_contact import cut_frame
+        frame=cut_frame(a,b,front,link>=2)
+        cut=cut_descriptor(link,a,b,u,point,normal,(0,0,0),front,v['seq'])
+        cut.update(crush=True,radius=round(min(.14,.072+.013*max(0,speed-self.crush_speed(form))),3),
+                   normal=packet(tuple(dot(normal,axis) for axis in frame)))
+        cuts.append(cut);v["contact"]=self.local_contact(point,shoulders,front)
+        v.update(leak=min(4.,v['leak']+.8),bleed_end=max(v['bleed_end'],now+18))
+
+    @staticmethod
+    def hand_velocity(last,pose,hand,now):
+        dt=now-last[2];i=7+hand*7;old=last[1]
+        if not .012<=dt<=.16 or old[31+hand]<.5 or pose[31+hand]<.5:return None
+        motion=sub(pose[i:i+3],old[i:i+3]);relative=sub(motion,sub(pose[:3],old[:3]))
+        speed=min(math.hypot(*motion),math.hypot(*relative))/dt
+        if speed>12.5:return None
+        return tuple(x*min(8.,speed) for x in unit(motion))
+
+    def start_throw(self,who,g,last,p,pose,room,now):
+        velocity=self.hand_velocity(last,p,g.hand,now)
+        if (not velocity or math.hypot(*velocity)<1.6) and now-g.launch_at<.12:velocity=g.launch
+        if not velocity or math.hypot(*velocity)<1.6:return
+        v=self._state(g.target,now);self.launch_seq+=1
+        v.update(launch_seq=self.launch_seq,launch_at=now,launch_velocity=velocity,launch_origin=pose[:3],
+                 launch_duration=1.,launch_stops=False,held_by=None)
+        probes=[]
+        for link,a,b,r in self.segments(g.target,pose):
+            for u in ((.5,) if link==0 else (.12,.55,.95)):
+                probes.append((along(a,b,u),r,(0,1,2,2,3,3)[link]))
+        result=sweep_body(probes,velocity,room)
+        if result:
+            dt,point,region,normal,speed=result
+            v.update(launch_duration=round(dt,4),launch_stops=True)
+            if speed>=self.crush_speed(self.forms.get(who)):
+                self.throws[g.target]=(now+dt,who,pose[:],point,region,normal,speed,self.forms.get(who,0))
 
     def anchors(self, who, p):
         # Match FernMonsterBody.Pose: the camera tracks the eyes, not the
@@ -367,10 +448,10 @@ class MonsterRoom:
     def local_contact(hit, shoulders, front):
         return packet(local(sub(hit, middle(*shoulders)), front))
 
-    def _strike(self, targets, old, p, missing_hand, dt, now, room):
+    def _strike(self, targets, old, p, missing_hand, dt, now, room, form):
         best = None
         for i in range(2):
-            if not self._fist(p, i, missing_hand) or old[31 + i] < .5:
+            if p[31+i]<.5 or old[31+i]<.5 or missing_hand & (258<<i):
                 continue
             hand = p[7 + 7*i:10 + 7*i]
             prev = old[7 + 7*i:10 + 7*i]
@@ -378,6 +459,8 @@ class MonsterRoom:
             travel = math.dist(prev, hand)
             motion = math.dist(sub(hand, p[:3]), sub(prev, old[:3]))
             speed = min(travel, motion) / dt
+            if not self._fist(p,i,missing_hand) and (not form or speed<self.crush_speed(form)):
+                continue
             if speed < .90 or motion > 14 * dt or travel > 1.65:
                 continue
             if room.startswith("hunt/") and (not clear(prev, hand, room) or not clear(p[:3], hand, room)):
@@ -410,7 +493,7 @@ class MonsterRoom:
                         along = sum(a*b for a,b in zip(sub(centre, prev), direction))
                         edge = along - math.sqrt(max(0, radius*radius-dist*dist))
                         hit = (a + d*min(travel, max(0, edge)) for a,d in zip(prev, direction))
-                        best = (dist, target, bit, i, speed, self.local_contact(hit, shoulders, front))
+                        best = (dist, target, bit, i, speed, tuple(hit), tuple(-d for d in direction))
         return best
 
     def observe(self, who, room, p, form, now, enabled=True, immune=frozenset(), swings=None, joints=None):
@@ -426,6 +509,7 @@ class MonsterRoom:
         self._pose_joints(who, p, joints if enabled else None)
         self.live[who] = (room, p, now)
         if not enabled or who in immune:
+            self.throws.pop(who,None)
             self.vitals.pop(who, None)
             self.wounds.pop(who, None)
         self._advance(who, now)
@@ -453,9 +537,6 @@ class MonsterRoom:
             elif any(self._fist(frame, i, missing) for _, frame in path):
                 fists |= 1 << i
         self.fists[who] = fists
-        if len(path) == 1 and not any(closed):
-            self.grabs.pop(who, None)
-            return
         targets = {}
         for target, (lobby, v, seen) in self.live.items():
             if target == who or target in immune or lobby != room or now - seen > .45:
@@ -470,9 +551,14 @@ class MonsterRoom:
         required = (0, 1) if g and g.part in (CRUSH, WAIST) else (g.hand,) if g else ()
         if g and any(not pulling[i] or any(frame[31+i] < .5 or frame[22+3*i] < .35
                                             for _, frame in path[:-1]) for i in required):
+            if (g.part==BODY and last and p[31+g.hand]>=.5 and p[22+3*g.hand]<.35
+                    and p[21+3*g.hand]<.45 and g.target in targets and now-g.at>=.12):
+                self.start_throw(who,g,last,p,targets[g.target],room,now)
             self.grabs.pop(who, None)
             g = None
-        if last:
+            # The releasing hand cannot also punch the carried player this frame.
+            return
+        if last and not g:
             old, stamp = last[1], last[2]
             impact = None
             for t, frame in path:
@@ -480,15 +566,17 @@ class MonsterRoom:
                 if dt < .012:
                     continue
                 if dt <= .34:
-                    strike = self._strike(targets, old, frame, missing, dt, now, room)
+                    strike = self._strike(targets, old, frame, missing, dt, now, room, form)
                     if strike and (impact is None or strike[0] < impact[0]):
                         impact = strike
                 old, stamp = frame, t
             if impact:
-                _, target, bit, i, speed, point = impact
+                _, target, bit, i, speed, point, normal = impact
                 region = self.region(bit)
                 if self.hit(target, region, speed, form, now, bit):
-                    self.vitals[target]["contact"] = point
+                    pose=targets[target];_,_,_,shoulders,front=self.anchors(target,pose)
+                    self.vitals[target]["contact"]=self.local_contact(point,shoulders,front)
+                    if form and speed>=self.crush_speed(form):self.impact(target,pose,point,region,normal,speed,form,now)
                     if form and bit != 1 and self.vitals[target]['values'][region] >= 32:
                         self._mark(target, bit, now)
                 return
@@ -517,7 +605,7 @@ class MonsterRoom:
                 if not any(eligible):
                     break
                 candidate = self._acquire(who, room, frame, targets, eligible, fresh, now)
-                if candidate and (not g or candidate.target == g.target and candidate.part in (CRUSH, WAIST)):
+                if candidate and (not g or candidate.target == g.target and (candidate.part in (CRUSH, WAIST) or g.part == BODY and candidate.part != BODY)):
                     if best and best.part in (CRUSH, WAIST) and candidate.part not in (CRUSH, WAIST):
                         continue
                     best = candidate
@@ -525,10 +613,12 @@ class MonsterRoom:
             if best:
                 pending[:] = [0., 0.]
                 self.grabs[who] = g = best
+                self.throws.pop(g.target,None)
+                if g.target in self.vitals:self.vitals[g.target].pop("launch_at",None)
         if not g or g.spent:
             return
         v = targets.get(g.target)
-        if v is None or now-g.at > max(4., CRUSH_SECONDS+2) or self.damage(g.target, now) & g.part:
+        if v is None or (g.part != BODY and now-g.at > max(4., CRUSH_SECONDS+2)) or self.damage(g.target, now) & g.part:
             self.grabs.pop(who, None)
             return
         hands = (0, 1) if g.part in (CRUSH, WAIST) else (g.hand,)
@@ -548,9 +638,13 @@ class MonsterRoom:
         if (g.part == CHEST and not large and now-g.at >= .55
                 and math.dist(sub(hand,p[:3]),g.relative)<.07 and math.dist(hand,chest)<.31):
             g.part=BODY
-            g.carry_offset=sub(v[:3],hand)
+            g.carry_offset=wrist_offset(p, g.hand, sub(v[:3],hand), True)
         if g.part == BODY:
-            goal=tuple(a+b for a,b in zip(hand,g.carry_offset))
+            if last:
+                measured=self.hand_velocity(last,p,g.hand,now)
+                if measured is not None and math.hypot(*measured)>.65:
+                    g.launch=measured;g.launch_at=now
+            goal=tuple(a+b for a,b in zip(hand,wrist_offset(p, g.hand, g.carry_offset)))
             if math.dist(v[:3],goal)>1.15 or (room.startswith("hunt/") and not clear(v[:3],goal,room)):
                 self.grabs.pop(who,None)
                 return
@@ -585,6 +679,11 @@ class MonsterRoom:
             direction = tuple(x/max(.001, distance) for x in delta)
             travel = min(distance, dot(motion, direction))
             braced = pulling[1-g.hand] and math.dist(off, chest) < .24*size
+            if not pulling[1-g.hand] or not self._brace(off, head, chest, size) or not self._visible(room, p, v, off):
+                g.part = BODY
+                g.carry_offset = wrist_offset(p, g.hand, sub(v[:3], hand), True)
+                self._state(g.target, now).update(stretch=0., touch=now, held_by=who)
+                return
             threshold = .13 if braced else .165
             if g.part == WAIST:
                 if not self._brace(off, head, chest, size):
@@ -615,7 +714,9 @@ class MonsterRoom:
         if g.part == CRUSH:
             self.crush_ready[who] = now+CRUSH_COOLDOWN
             self._injure(g.target, g.region, CRUSH_ENERGY, now)
-            dest["crusher"] = who
+            # The complete, held two-palm squeeze is a single finishing action.
+            dest.update(crusher=who)
+            self._release(g.target)
         else:
             self._injure(g.target, g.region, ENERGY.get(g.part, 32), now, torn=g.part)
             if self.public_id:
@@ -659,13 +760,6 @@ class MonsterRoom:
             size = 1.8 if large else 1.
             origin = middle(*shoulders)
             dual = all(held) and all(self._visible(room, p, v, palm) for palm in palms)
-            if dual and self.forms[who] == 5:
-                for region, centre in enumerate((head, chest)):
-                    if self._enclosing(*palms, centre, size, True):
-                        if now < self.crush_ready.get(who, 0):
-                            return None
-                        return Pull(target, CRUSH, 0, now, (), local(sub(middle(*palms), origin), front),
-                                    span=math.dist(*palms), region=region)
             for i, hand in enumerate(palms):
                 if not held[i] or not self._visible(room, p, v, hand):
                     continue
@@ -702,6 +796,8 @@ class MonsterRoom:
                     if missing & part or distance >= best or distance > .245:
                         continue
                     best = distance
+                    if not dual or not self._brace(palms[1-i], head, chest, size):
+                        part = BODY
                     chosen = Pull(target, part, i, now, sub(hand, p[:3]), contact, region=self.region(part),
-                                  carry_offset=sub(v[:3],hand) if part==BODY else (0.,0.,0.))
+                                  carry_offset=wrist_offset(p, i, sub(v[:3],hand), True) if part==BODY else (0.,0.,0.))
         return chosen

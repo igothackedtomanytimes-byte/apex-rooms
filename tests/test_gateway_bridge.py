@@ -74,6 +74,23 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.db) as db:
             return db.execute("SELECT coins FROM wallets WHERE player=?", (self.account,)).fetchone()[0]
 
+    async def test_timed_menu_and_role(self):
+        ws, auth = await self.player()
+        ident=auth["id"]
+        await self.command("grantmenu",player_id=ident,menu="owner",minutes=1)
+        console=self.bridge.room.console
+        self.assertTrue(console.permissions(self.account)["consoleAccess"])
+        self.assertFalse(console.owner(self.account))
+        with patch("owner_console.time.time",return_value=console.menu_grants[self.account,"owner"]+1):
+            self.assertFalse(console.permissions(self.account)["consoleAccess"])
+        await self.command("role",player_id=ident,rank="co_owner",minutes=1)
+        self.assertEqual(console.rank(self.account),3)
+        with self.assertRaises(ValueError):
+            console.run(self.account,self.bridge.room.lobbies[self.account],dict(op="ban",text=ident,seconds=-1,nonce="f"*32))
+        await self.command("revokemenu",player_id=ident,menu="owner")
+        self.assertFalse(console.has_menu(self.account))
+        await ws.close()
+
     async def test_auth_validation_and_normal_game_routes(self):
         self.assertEqual((await self.client.get("/")).status, 200)
         self.assertEqual((await self.client.get("/PublicServer.json")).status, 200)
@@ -90,7 +107,7 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.post(self.body("coins", player_id="１２３４５６", amount=1)))[0], 400)
         self.assertEqual((await self.post(self.body("coins", player_id="123456", amount=True)))[0], 400)
         result = await self.command("status")
-        self.assertEqual(result["result"]["release"], "V64")
+        self.assertEqual(result["result"]["release"], "V67")
         ws, login = await self.player()
         self.assertNotIn("error", login)
         await ws.close()
@@ -180,7 +197,7 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.db) as db:
             self.assertIsNone(db.execute("SELECT 1 FROM player_ids WHERE public_id='998877'").fetchone())
         first = (await self.command("catalog_data"))["result"]
-        self.assertTrue(first["version"].startswith("V64:"))
+        self.assertTrue(first["version"].startswith("V67:"))
         self.assertNotIn("owner", {item["id"] for item in first["items"]})
         self.assertFalse(next(item for item in first["items"] if item["id"] == "starter_monster")["revocable"])
         dc.CATALOGUE.add("future_shoes")

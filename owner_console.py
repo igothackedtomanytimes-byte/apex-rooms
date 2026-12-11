@@ -7,7 +7,7 @@ import time
 from playtest import CATALOGUE, REVIEWED_AWARDS
 from modes import PAID, FREE, FORMS
 
-ROLES = {"staff_role": "staff", "admin_role": "admin", "clear_role": "player"}
+ROLES = {"co_owner_role":"co_owner","delegate_role":"delegated_owner","staff_role": "staff", "admin_role": "admin", "clear_role": "player"}
 BUNDLES = {
     "give_forms": set(FORMS),
     "give_outfits": (PAID | FREE) - set(FORMS),
@@ -25,7 +25,7 @@ TRAVEL = {"forward", "lobby", "shop", "mainmap", "sandbox", "checkpoint", "recal
 DISCORD_ROOM_FLAGS = ROOM_FLAGS - {"event"}
 DISCORD_PLAYER_ACTIONS = {"heal","revive","respawn","freeze","mute"}
 DISCORD_ACTIONS = (set(ROLES) | set(BUNDLES) | DISCORD_ROOM_FLAGS | DISCORD_PLAYER_ACTIONS |
-                   {"inspect","logs","bans","grant","remove","coins","ban","unban","kick","announce","restart"})
+                   {"grantmenu","revokemenu","inspect","logs","bans","grant","remove","coins","ban","unban","kick","announce","restart"})
 PRIVATE_TEST = re.compile(r"(?:hub|sandbox)/ROOM-TEST[A-Z0-9]{4,8}")
 # Every test action is temporary and self-targeted. A code never authorizes
 # wallet, inventory, moderation, or room-wide changes.
@@ -36,11 +36,14 @@ class Console:
         self.h=host
         self.rooms={}
         self.private_tests=os.environ.get("APEX_PRIVATE_TESTS","1").strip().lower() in ("1","true","yes","on")
+        self.menu_grants={}
         self.event_owners={}
         self.flags={}
         self.inbox={}
         self.landings={}
         with sqlite3.connect(host.database) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS apex_menu_access(account TEXT, menu TEXT, expiry REAL, PRIMARY KEY(account,menu))")
+            self.menu_grants.update(((a,m),e) for a,m,e in db.execute("SELECT account,menu,expiry FROM apex_menu_access WHERE expiry=0 OR expiry>?",(time.time(),)))
             db.execute("""CREATE TABLE IF NOT EXISTS apex_action_log(
                 sender TEXT NOT NULL, nonce TEXT NOT NULL, at INTEGER NOT NULL, room TEXT NOT NULL,
                 op TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(sender,nonce))""")
@@ -52,12 +55,19 @@ class Console:
     def testing(self,room):
         return self.private_tests and PRIVATE_TEST.fullmatch(room) is not None
 
+    def has_menu(self,account):
+        for menu in ("owner","moderator"):
+            expires=self.menu_grants.get((account,menu),-1)
+            if expires==0 or expires>time.time():
+                return True
+        return False
+
     def allowed(self,account):
         return self.owner(account) or (
             account in self.h.peers and self.testing(self.h.lobbies.get(account,"")))
 
     def permissions(self,account):
-        return dict(consoleVersion=3, consoleAccess=self.allowed(account),
+        return dict(consoleVersion=3, consoleAccess=self.allowed(account) or self.has_menu(account),
                     testRoom=self.testing(self.h.lobbies[account]))
 
     def default_damage(self,room):
@@ -93,13 +103,15 @@ class Console:
         del queue[:-32]
 
     def rank(self, account):
-        if self.owner(account):return 3
+        if account==self.h.policy.owner:return 5
         h = self.h
         tags = h.playtest.wardrobe(account,h.lockers,h.badge_store,False)["titles"]
-        return 2 if "admin" in tags else 1 if "staff" in tags else 0
+        return 4 if "delegated_owner" in tags else 3 if "co_owner" in tags else 2 if "admin" in tags else 1 if "staff" in tags else 0
 
     def run(self,sender,room,req):
         h=self.h
+        if self.has_menu(sender) and req.get("op") in {"inspect","logs","bans"} and room==h.lobbies.get(sender):
+            return self._execute(sender,room,req["op"],req.get("text") or h.public_id(sender),0,"","")
         delegated = req.get("op") in ("kick","ban") and not self.owner(sender)
         if room!=h.lobbies.get(sender) or not (delegated or self.allowed(sender)):
             raise ValueError("Owner access required")
@@ -114,8 +126,8 @@ class Console:
             target = next((p for p,r in h.lobbies.items() if r==room and h.public_id(p)==ident),None)
             if not rank or not target or self.rank(target)>=rank:
                 raise ValueError("No moderation access to this player")
-            if op=="ban" and (rank<2 or value!=3600):
-                raise ValueError("Admin bans must be one hour")
+            if op=="ban" and (rank<2 or rank==2 and value!=3600 or rank==3 and not 60<=value<=86400):
+                raise ValueError("Ban duration outside your rank")
         elif not self.owner(sender) and (op not in TEST_ACTIONS or ident!=h.public_id(sender)):
             raise ValueError("Only the authenticated owner can do that")
         return self._execute(sender,room,op,ident,value,item,nonce)
@@ -130,7 +142,7 @@ class Console:
             raise ValueError("Invalid command")
         if ident==self.h.owner_number and op in {"kick","ban","mute","freeze"}:
             raise ValueError("The game owner is protected")
-        if op in {"grant","remove"} and item in {"staff","admin"}:
+        if op in {"grant","remove"} and item in {"staff","admin","co_owner","delegated_owner"}:
             raise ValueError("Use the role command to change player rank")
         return self._execute("discord:"+actor,"",op,ident,value,item,nonce,external=True)
 
@@ -142,7 +154,7 @@ class Console:
                 row=db.execute("SELECT account FROM player_ids WHERE public_id=?", (ident,)).fetchone()
                 if not row:raise ValueError("Unknown permanent ID")
                 target=row[0]
-            rank="Owner" if target==h.policy.owner and ident==h.owner_number else ("Player","Staff","Admin","Owner")[self.rank(target)]
+            rank="Owner" if target==h.policy.owner and ident==h.owner_number else ("Player","Moderator","Admin","Co-Owner","Owner","Main Owner")[self.rank(target)]
             coins=h.lockers.load(target)["coins"]
             return dict(message=f"{ident} / {rank} / {coins} coins")
         if op=="logs":
@@ -179,11 +191,17 @@ class Console:
                 if op in {"dummyidle","dummyfreeze"} and not room.startswith("sandbox/"):raise ValueError("Enter Sandbox first")
                 if op=="event" and room.startswith("sandbox/"):raise ValueError("Start the event in the main lobby")
                 flags=roomstate if op in ROOM_FLAGS else self.flags.setdefault(target,{})
+            elif op in {"grantmenu","revokemenu"}:
+                if ident==h.owner_number or item not in {"moderator","owner"} or not 0<=value<=31536000:
+                    raise ValueError("Invalid menu grant or protected owner")
+                expiry=(time.time()+value if value else 0) if op=="grantmenu" else -1
+                db.execute("INSERT OR REPLACE INTO apex_menu_access VALUES(?,?,?)",(target,item,expiry))
             elif op in ROLES:
                 if ident==h.owner_number:raise ValueError("Owner access is bound to this account")
-                for role in ("admin","staff"):
-                    db.execute("INSERT OR REPLACE INTO owner_awards VALUES(?,?,?,0)",
-                               (target,role,int(ROLES[op]==role)))
+                if not 0<=value<=31536000:raise ValueError("Invalid role duration")
+                for role in ("admin","staff","co_owner","delegated_owner"):
+                    db.execute("INSERT OR REPLACE INTO owner_awards VALUES(?,?,?,?)",
+                               (target,role,int(ROLES[op]==role),time.time()+value if value and ROLES[op]==role else 0))
                 refresh=True
             elif op in BUNDLES:
                 for award in BUNDLES[op]:
@@ -201,7 +219,7 @@ class Console:
                 db.execute("UPDATE wallets SET coins=MAX(0,MIN(2147483600,coins+?)) WHERE player=?",(value,target))
                 balance=db.execute("SELECT coins FROM wallets WHERE player=?",(target,)).fetchone()[0]
             elif op=="ban":
-                if value!=-1 and not 60<=value<=31536000:raise ValueError("Invalid ban duration")
+                if value!=-1 and not 1<=value<=31536000:raise ValueError("Invalid ban duration")
                 db.execute("""INSERT INTO fern_bans VALUES(?,?) ON CONFLICT(account) DO UPDATE SET
                     expiry=CASE WHEN expiry=-1 OR excluded.expiry=-1 THEN -1 ELSE MAX(expiry,excluded.expiry) END""",
                     (target,-1 if value==-1 else int(time.time())+value))
@@ -231,6 +249,9 @@ class Console:
                 refresh=True;effect='equip'
             else:raise ValueError("Unknown owner action")
             db.execute("INSERT INTO apex_action_log VALUES(?,?,?,?,?,?,?)",(sender,nonce,int(time.time()),room,op,ident,item or str(value)))
+        if op in {"grantmenu","revokemenu"}:
+            self.menu_grants[target,item]=expiry
+            return dict(message="Updated "+item+" menu for "+ident)
         if flags is not None:
             flags[op]=value
             if op=="event":
