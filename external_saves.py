@@ -55,9 +55,16 @@ class PostgresStore:
 
     def connect(self):
         import psycopg
-        return psycopg.connect(self.dsn, connect_timeout=12, sslmode="verify-full",
-                               application_name="apex-saves", options="-c statement_timeout=20000",
-                               sslrootcert="system")
+        db = psycopg.connect(self.dsn, connect_timeout=12, sslmode="verify-full",
+                             application_name="apex-saves",
+                             sslrootcert=str(Path(__file__).with_name("prod-ca-2021.crt")))
+        try:
+            db.execute("SET LOCAL search_path TO apex_private, pg_catalog")
+            db.execute("SET LOCAL statement_timeout TO '20s'")
+        except Exception:
+            db.close()
+            raise
+        return db
 
     def acquire(self, writer):
         with self.connect() as db:
