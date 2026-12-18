@@ -44,7 +44,8 @@ class Peer:
 
 
 class Table:
-    def __init__(self, code, pvp, public):
+    def __init__(self, code, pvp, public, version=10):
+        self.version = version
         self.code, self.pvp, self.public = code, pvp, public
         self.players = {}
         self.epoch = 0
@@ -71,12 +72,12 @@ class Table:
         if len(data) < 13 or data[5] != self.pvp:
             return False
         pos = 6
-        for i in range(7):
+        for i in range(7 if self.version == 10 else 11):
             if pos >= len(data) or data[pos] not in (0, 1):
                 return False
             if i < CAPACITY and bool(data[pos]) != (i in self.players):
                 return False
-            pos += 79 if data[pos] else 1
+            pos += (79 if self.version == 10 else 87) if data[pos] else 1
         return pos == len(data)
 
     def forward(self, peer, data):
@@ -98,7 +99,7 @@ class Table:
             return False
         if peer.seat and op == POSE and len(data) == 60 and 0 in self.players:
             self.players[0].emit(bytes((POSE, peer.seat)) + data[1:])
-        elif not peer.seat and op == VIEW and 13 <= len(data) <= 559:
+        elif not peer.seat and op == VIEW and 13 <= len(data) <= (559 if self.version == 10 else 963):
             # Drop in-flight frames from before the latest join or departure.
             if struct.unpack_from("<I", data, 1)[0] != self.epoch:
                 return True
@@ -115,13 +116,14 @@ class Table:
 
 
 class Lobby:
-    def __init__(self):
+    def __init__(self, version=10):
+        self.version = version
         self.tables = {}
         self.pending = 0
         self.handshakes = deque()
 
     def admit(self, peer, data):
-        if len(data) != 10 or data[:4] != b"APX\x0a":
+        if len(data) != 10 or data[:4] != b"APX" + bytes((self.version,)):
             return BAD
         action, pvp, number = struct.unpack_from("<BBI", data, 4)
         if pvp > 1 or action not in (CREATE, JOIN, QUICK):
@@ -144,7 +146,7 @@ class Lobby:
                 number = 100000 + secrets.randbelow(900000)
                 while number in self.tables:
                     number = 100000 + secrets.randbelow(900000)
-                room = self.tables[number] = Table(number, pvp, action == QUICK)
+                room = self.tables[number] = Table(number, pvp, action == QUICK, self.version)
         room.seat(peer)
         return 0
 
@@ -222,15 +224,21 @@ class Lobby:
 
 
 def install_sandbox(app):
-    lobby = Lobby()
+    # Keep incompatible snapshots and quick-play pools separate.
+    def register(version):
+        lobby = Lobby(version)
+        path = f"/sandbox/v{version}"
 
-    async def health(request):
-        return web.json_response({"sandbox": 10, "transport": "wss", "capacity": CAPACITY},
-                                 headers={"Cache-Control": "no-store"})
+        async def health(request):
+            return web.json_response({"sandbox": version, "transport": "wss", "capacity": CAPACITY},
+                                     headers={"Cache-Control": "no-store"})
 
-    app.router.add_get(PATH + "/health", health)
-    app.router.add_get(PATH, lobby.connect)
-    return lobby
+        app.router.add_get(path + "/health", health)
+        app.router.add_get(path, lobby.connect)
+        return lobby
+
+    register(11)
+    return register(10)
 
 
 if __name__ == "__main__":
