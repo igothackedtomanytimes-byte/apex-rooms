@@ -71,13 +71,13 @@ class Table:
         # The sender cannot assign a new seat or change the queue's PvP mode.
         if len(data) < 13 or data[5] != self.pvp:
             return False
-        pos = 6
+        pos = 10 if self.version == 12 else 6
         for i in range(7 if self.version == 10 else 11):
             if pos >= len(data) or data[pos] not in (0, 1):
                 return False
             if i < CAPACITY and bool(data[pos]) != (i in self.players):
                 return False
-            pos += (79 if self.version == 10 else 87) if data[pos] else 1
+            pos += ({10: 79, 11: 87, 12: 96}[self.version]) if data[pos] else 1
         return pos == len(data)
 
     def forward(self, peer, data):
@@ -97,9 +97,9 @@ class Table:
         peer.state += 1
         if peer.state > 85:
             return False
-        if peer.seat and op == POSE and len(data) == 60 and 0 in self.players:
+        if peer.seat and op == POSE and len(data) == (69 if self.version == 12 else 60) and 0 in self.players:
             self.players[0].emit(bytes((POSE, peer.seat)) + data[1:])
-        elif not peer.seat and op == VIEW and 13 <= len(data) <= (559 if self.version == 10 else 963):
+        elif not peer.seat and op == VIEW and 13 <= len(data) <= ({10: 559, 11: 963, 12: 1066}[self.version]):
             # Drop in-flight frames from before the latest join or departure.
             if struct.unpack_from("<I", data, 1)[0] != self.epoch:
                 return True
@@ -126,7 +126,7 @@ class Lobby:
         if len(data) != 10 or data[:4] != b"APX" + bytes((self.version,)):
             return BAD
         action, pvp, number = struct.unpack_from("<BBI", data, 4)
-        if pvp > 1 or action not in (CREATE, JOIN, QUICK):
+        if pvp > (3 if self.version == 12 else 1) or action not in (CREATE, JOIN, QUICK):
             return BAD
         if action == JOIN:
             room = self.tables.get(number)
@@ -188,7 +188,7 @@ class Lobby:
         if len(self.handshakes) >= 120 or self.pending >= 32:
             raise web.HTTPTooManyRequests()
         self.handshakes.append(now)
-        ws = web.WebSocketResponse(max_msg_size=1024, compress=False, heartbeat=18, timeout=2)
+        ws = web.WebSocketResponse(max_msg_size=1152, compress=False, heartbeat=18, timeout=2)
         pending = True
         self.pending += 1
         peer = Peer(ws)
@@ -237,6 +237,7 @@ def install_sandbox(app):
         app.router.add_get(path, lobby.connect)
         return lobby
 
+    register(12)
     register(11)
     return register(10)
 
