@@ -109,6 +109,8 @@ def application(directory, hostname, save_store=None):
         app.cleanup_ctx.append(daily)
     app.router.add_get("/", home)
     app.router.add_get("/room", connect)
+    from sandbox_v10 import install_sandbox
+    install_sandbox(app)
     app.router.add_get("/PublicServer.json", config)
     from gateway_bridge import install as install_gateway_bridge
     if not install_gateway_bridge(app, room) and any(k.startswith("APEX_DISCORD_") for k in os.environ):
