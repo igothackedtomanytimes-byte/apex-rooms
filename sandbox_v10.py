@@ -49,6 +49,7 @@ class Table:
         self.code, self.pvp, self.public = code, pvp, public
         self.players = {}
         self.epoch = 0
+        self.accepted = {}
 
     def seat(self, peer):
         index = next(n for n in range(CAPACITY) if n not in self.players)
@@ -71,14 +72,84 @@ class Table:
         # The sender cannot assign a new seat or change the queue's PvP mode.
         if len(data) < 13 or data[5] != self.pvp:
             return False
-        pos = 10 if self.version == 12 else 6
+        actors = {}
+        pos = 10 if self.version >= 12 else 6
         for i in range(7 if self.version == 10 else 11):
             if pos >= len(data) or data[pos] not in (0, 1):
                 return False
             if i < CAPACITY and bool(data[pos]) != (i in self.players):
                 return False
-            pos += ({10: 79, 11: 87, 12: 96}[self.version]) if data[pos] else 1
-        return pos == len(data)
+            if self.version == 14 and data[pos]:
+                if pos + 96 > len(data):
+                    return False
+                # Host cannot assert arbitrary health, holder slots or modes.
+                if (not data[pos+1] or data[pos+2] > 100 or data[pos+4] > 3 or data[pos+5] > 19
+                        or data[pos+6] > 4 or data[pos+7] > 1 or data[pos+8] > 7
+                        or data[pos+11] > 7 or data[pos+12] > 7 or data[pos+88] > 8 or data[pos+89] > 7):
+                    return False
+                # The relay owns admission, mode, kit rights and damage
+                # continuity. Hits themselves require the host's posed mesh.
+                life, hp, lost = data[pos+1:pos+4]
+                flags = data[pos+5]
+                role, monster = flags >> 2, flags & 1
+                if i < CAPACITY:
+                    if self.pvp == 0 and (hp != 100 or lost or data[pos+4]):
+                        return False
+                    if self.pvp < 2 and role:
+                        return False
+                    if self.pvp >= 2:
+                        if monster and role != 2:
+                            return False
+                        if data[pos+74] and (role != 4 or data[pos+74] != 1):
+                            return False
+                old = self.accepted.get(i)
+                if old is not None and old[0] == life:
+                    if hp > old[1] or (lost & old[2]) != old[2] or role != old[3]:
+                        return False
+                holder = data[pos+6] - 1
+                actors[i] = (life,hp,lost,role,monster,holder)
+                if holder >= 0 and (holder == i or holder not in self.players or
+                                    (self.pvp == 0 and (i < CAPACITY or i >= 7))):
+                    return False
+            pos += ({10: 79, 11: 87, 12: 96, 14: 96}[self.version]) if data[pos] else 1
+        if self.version != 14:
+            return pos == len(data)
+        for slot, state in actors.items():
+            carrier = state[5]
+            if carrier >= 0 and not actors[carrier][4]:
+                return False
+        if self.pvp >= 2:
+            roles = [x[3] for i,x in actors.items() if i < CAPACITY]
+            if roles.count(2) > 1 or roles.count(4) > int(self.pvp == 3):
+                return False
+        if pos+4 > len(data) or len(data)-pos > 1120 or data[pos] > 1:
+            return False
+        pos += 4
+        while pos < len(data):
+            op = data[pos]
+            if op < 11:
+                if pos+14 > len(data) or data[pos+13] > 16:
+                    return False
+                size = 14 + data[pos+13]*14
+                if pos+size > len(data) or any(data[k] > 63 for k in range(pos+14, pos+size, 14)):
+                    return False
+            elif 32 <= op <= 44:
+                if pos+5 > len(data):
+                    return False
+                tile = struct.unpack_from("<H", data, pos+2)[0]
+                n = data[pos+4]
+                if tile >= (16384 if op == 43 else 768) or n >= 128:
+                    return False
+                if n and sum((x >> 4)+1 for x in data[pos+5:pos+5+n]) != 256:
+                    return False
+                size = 5 + (n or 128)
+            else:
+                return False
+            pos += size
+        if pos != len(data):
+            return False
+        self.accepted = actors
+        return True
 
     def forward(self, peer, data):
         now = time.monotonic()
@@ -97,9 +168,20 @@ class Table:
         peer.state += 1
         if peer.state > 85:
             return False
-        if peer.seat and op == POSE and len(data) == (69 if self.version == 12 else 60) and 0 in self.players:
+        if peer.seat and op == POSE and len(data) == (69 if self.version >= 12 else 60) and 0 in self.players:
+            if self.version == 14:
+                # A peer submits only tracked input. Reject impossible tool,
+                # reach and action IDs before delivery to the simulation.
+                if data[55] > 3 or data[59] > 5:
+                    return False
+                coords = struct.unpack_from("<9h", data, 1)
+                if not -700 <= coords[1] < 15000 or sum(x*x for x in coords[:3]) > 27010**2:
+                    return True
+                for base in (3, 6):
+                    if sum((coords[base+i]-coords[i])**2 for i in range(3)) > 2310**2:
+                        return True
             self.players[0].emit(bytes((POSE, peer.seat)) + data[1:])
-        elif not peer.seat and op == VIEW and 13 <= len(data) <= ({10: 559, 11: 963, 12: 1066}[self.version]):
+        elif not peer.seat and op == VIEW and 13 <= len(data) <= ({10: 559, 11: 963, 12: 1066, 14: 2186}[self.version]):
             # Drop in-flight frames from before the latest join or departure.
             if struct.unpack_from("<I", data, 1)[0] != self.epoch:
                 return True
@@ -126,7 +208,7 @@ class Lobby:
         if len(data) != 10 or data[:4] != b"APX" + bytes((self.version,)):
             return BAD
         action, pvp, number = struct.unpack_from("<BBI", data, 4)
-        if pvp > (3 if self.version == 12 else 1) or action not in (CREATE, JOIN, QUICK):
+        if pvp > (3 if self.version >= 12 else 1) or action not in (CREATE, JOIN, QUICK):
             return BAD
         if action == JOIN:
             room = self.tables.get(number)
@@ -188,7 +270,7 @@ class Lobby:
         if len(self.handshakes) >= 120 or self.pending >= 32:
             raise web.HTTPTooManyRequests()
         self.handshakes.append(now)
-        ws = web.WebSocketResponse(max_msg_size=1152, compress=False, heartbeat=18, timeout=2)
+        ws = web.WebSocketResponse(max_msg_size=2304 if self.version == 14 else 1152, compress=False, heartbeat=18, timeout=2)
         pending = True
         self.pending += 1
         peer = Peer(ws)
@@ -237,6 +319,7 @@ def install_sandbox(app):
         app.router.add_get(path, lobby.connect)
         return lobby
 
+    register(14)
     register(12)
     register(11)
     return register(10)
